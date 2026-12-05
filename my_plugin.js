@@ -1,0 +1,541 @@
+(function () {
+    'use strict';
+
+    // Впишите сюда актуальный адрес туннеля (без слэша в конце)
+    var BACKEND_URL = (function () {
+        try {
+            if (document.currentScript && document.currentScript.src) {
+                return new URL(document.currentScript.src).origin;
+            }
+            var scripts = document.getElementsByTagName('script');
+            for (var i = scripts.length - 1; i >= 0; i--) {
+                if (scripts[i].src && scripts[i].src.indexOf('my_plugin.js') !== -1) {
+                    return new URL(scripts[i].src).origin;
+                }
+            }
+        } catch (e) {}
+        return '';
+    })();
+
+    function MyCollapsComponent(object) {
+        var self = this;
+        var network = new Lampa.Reguest();
+        var scroll = new Lampa.Scroll({ mask: true, over: true, step: 250 });
+        var html = $('<div class="online-prestige" style="height: 100%; display: flex; flex-direction: column;"></div>');
+        var filterBar = $('<div class="online-prestige__head" style="display: flex; align-items: center; gap: 8px; padding: 10px 14px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -ms-overflow-style: none;"></div>');
+        var last_focus;
+
+        var selectedSeasonIdx = 0;
+        var selectedVoiceIdx = 0;
+        var selectedFormat = '1080p';
+        var currentData = null;
+        var customSearchTitle = '';
+
+        function getMovieTitle() {
+            if (customSearchTitle) return customSearchTitle;
+            var m = object.movie || {};
+            if (currentData && currentData.title && currentData.title !== 'Видео') return currentData.title;
+            return m.title || m.name || m.original_title || m.original_name || 'Видео';
+        }
+
+        function makeHeadChip(iconHtml, label, badgeText, maxBadgeWidth) {
+            var inner = '';
+            if (iconHtml) inner += '<span style="display:flex;align-items:center;">' + iconHtml + '</span>';
+            if (label) inner += '<span style="font-size: 1.05em;">' + label + '</span>';
+            if (badgeText) {
+                var maxW = maxBadgeWidth || '115px';
+                inner += '<span style="background: rgba(255,255,255,0.2); padding: 2px 7px; border-radius: 5px; font-size: 0.85em; max-width: ' + maxW + '; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block;">' + badgeText + '</span>';
+            }
+            return $('<div class="selector" style="display: inline-flex; align-items: center; gap: 7px; padding: 8px 11px; background: rgba(255,255,255,0.08); border-radius: 9px; cursor: pointer; flex-shrink: 0;">' + inner + '</div>');
+        }
+
+        this.renderHeader = function (options) {
+            filterBar.empty();
+
+            // 1. Кнопка перехода на карточку фильма (описание, постер, рейтинг)
+            var infoSvg = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"></rect><line x1="8" y1="8" x2="16" y2="8"></line><line x1="8" y1="12" x2="16" y2="12"></line><line x1="8" y1="16" x2="12" y2="16"></line></svg>';
+            var btnCard = makeHeadChip(infoSvg, '', '');
+            btnCard.on('hover:enter', function () {
+                Lampa.Activity.backward();
+            });
+            filterBar.append(btnCard);
+
+            // 2. Поиск / Уточнить название
+            var searchSvg = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>';
+            var btnSearch = makeHeadChip(searchSvg, '', getMovieTitle(), '95px');
+            btnSearch.on('hover:enter', function () {
+                openRefineMenu();
+            });
+            filterBar.append(btnSearch);
+
+            // 3. Источник
+            var sourceBadge = (selectedFormat === '1080p') ? 'Collaps DASH' : 'Collaps HLS';
+            var btnSource = makeHeadChip('', 'Источник', sourceBadge, '105px');
+            btnSource.on('hover:enter', function () {
+                Lampa.Select.show({
+                    title: 'Источник',
+                    items: [
+                        { title: 'Collaps DASH (1080p)', val: '1080p', selected: selectedFormat === '1080p' },
+                        { title: 'Collaps HLS (720p)', val: '720p', selected: selectedFormat === '720p' }
+                    ],
+                    onSelect: function (item) {
+                        selectedFormat = item.val;
+                        options.onRefresh();
+                    },
+                    onBack: function () { Lampa.Controller.toggle('content'); }
+                });
+            });
+            filterBar.append(btnSource);
+
+            // 4. Фильтр
+            if (options.filterBadge) {
+                var btnFilter = makeHeadChip('', 'Фильтр', options.filterBadge, '125px');
+                btnFilter.on('hover:enter', options.onOpenFilter);
+                filterBar.append(btnFilter);
+            }
+        };
+        this.create = function () {
+            var movie = object.movie || {};
+            var kp_id = movie.kinopoisk_id || '';
+            var imdb_id = movie.imdb_id || '';
+
+            scroll.render().css({ 'overflow-y': 'auto', '-webkit-overflow-scrolling': 'touch', 'touch-action': 'pan-y' });
+            html.append(filterBar).append(scroll.render());
+
+            if (!kp_id && !imdb_id) {
+                this.empty('У фильма нет Kinopoisk или IMDb ID');
+                return this.render();
+            }
+
+            var url = BACKEND_URL + '/api/collaps?kp=' + encodeURIComponent(kp_id) + '&imdb=' + encodeURIComponent(imdb_id);
+            this.load(url);
+            return this.render();
+        };
+
+        this.load = function (url) {
+            this.activity.loader(true);
+            scroll.clear();
+            filterBar.empty();
+
+            network.native(url, function (data) {
+                this.activity.loader(false);
+                if (!data || data.error) return this.empty('Ошибка: ' + (data ? data.error : 'пустой ответ'));
+
+                currentData = data;
+                if (data.type === 'serial' && data.seasons && data.seasons.length) {
+                    this.renderSerial();
+                } else if (data.variants) {
+                    this.buildMovie(data);
+                } else {
+                    this.empty('Поток не найден');
+                }
+            }.bind(this), function () {
+                this.activity.loader(false);
+                this.empty('Нет связи с сервером парсера');
+            }.bind(this));
+        };
+                function clearAllTimelines(onlyWatched) {
+            if (!currentData) return;
+
+            function processHash(h) {
+                var tl = Lampa.Timeline.view(h);
+                if (!onlyWatched || (tl.percent || 0) >= 90) {
+                    Lampa.Timeline.update({ hash: h, percent: 0, time: 0, duration: tl.duration || 0 });
+                }
+            }
+
+            if (currentData.type === 'serial' && currentData.seasons) {
+                currentData.seasons.forEach(function (s) {
+                    var sNum = s.season || 1;
+                    (s.episodes || []).forEach(function (ep) {
+                        var eNum = ep.episode || 1;
+                        processHash(Lampa.Utils.hash(object.movie.id + '_collaps_s' + sNum + '_e' + eNum));
+                    });
+                });
+                self.renderSerial();
+            } else {
+                processHash(Lampa.Utils.hash(object.movie.id + '_collaps_movie'));
+                if (currentData.variants) self.buildMovie(currentData);
+            }
+
+            Lampa.Noty.show(onlyWatched ? 'Все метки просмотра очищены' : 'Все тайм-коды очищены');
+        }
+
+
+        this.createCard = function (title, badge, hash, playUrl, onPlay) {
+            var self = this;
+            var card = $('<div class="online-prestige__item selector" style="padding: 16px 20px; margin-bottom: 10px; background: rgba(255,255,255,0.08); border-radius: 10px; cursor: pointer; position: relative; overflow: hidden;">' +
+                '<div style="display: flex; justify-content: space-between; align-items: center; gap: 15px;">' +
+                    '<div style="font-size: 1.15em; font-weight: 500; display: flex; align-items: center; gap: 8px;">' +
+                        '<span class="watched-mark" style="display: none; color: #4caf50; font-weight: bold;">✓</span>' +
+                        '<span>' + title + '</span>' +
+                    '</div>' +
+                    '<div style="opacity: 0.65; font-size: 0.9em; white-space: nowrap;">' + badge + '</div>' +
+                '</div>' +
+                '<div class="timeline-bar" style="position: absolute; bottom: 0; left: 0; height: 3px; width: 0%; background: #fff;"></div>' +
+            '</div>');
+
+            function updateVisualProgress() {
+                var tl = Lampa.Timeline.view(hash);
+                var percent = tl.percent || 0;
+                card.find('.timeline-bar').css('width', percent + '%');
+                if (percent >= 90) {
+                    card.find('.watched-mark').show();
+                    card.css('opacity', '0.65');
+                } else {
+                    card.find('.watched-mark').hide();
+                    card.css('opacity', '1');
+                }
+            }
+
+            updateVisualProgress();
+
+            card.on('hover:focus', function (e) {
+                last_focus = e.target;
+                scroll.update($(e.target), true);
+            });
+
+            card.on('hover:enter', function () {
+                onPlay(Lampa.Timeline.view(hash));
+            });
+
+            card.on('hover:long', function () {
+                var tl = Lampa.Timeline.view(hash);
+
+                Lampa.Select.show({
+                    title: 'Действие',
+                    items: [
+                        { title: 'Запустить плеер - Lampa', action: 'play' },
+                        { title: 'Видео', separator: true },
+                        { title: 'Пометить', action: 'mark' },
+                        { title: 'Снять отметку', action: 'unmark' },
+                        { title: 'Сбросить тайм-код', action: 'reset' },
+                        { title: 'Копировать ссылку на видео', action: 'copy' },
+                        { title: 'Еще', separator: true },
+                        { title: 'Очистить все метки', action: 'clear_marks' },
+                        { title: 'Очистить все тайм-коды', action: 'clear_timelines' },
+                        { title: 'Уточнить название', action: 'refine_title' }
+                    ],
+                    onSelect: function (item) {
+                        if (item.action === 'play') {
+                            onPlay(Lampa.Timeline.view(hash));
+                        } else if (item.action === 'mark') {
+                            Lampa.Timeline.update({ hash: hash, percent: 100, time: tl.duration || 100, duration: tl.duration || 100 });
+                            updateVisualProgress();
+                            Lampa.Noty.show('Отмечено как просмотренное');
+                        } else if (item.action === 'unmark') {
+                            Lampa.Timeline.update({ hash: hash, percent: 0, time: 0, duration: tl.duration || 0 });
+                            updateVisualProgress();
+                            Lampa.Noty.show('Отметка снята');
+                        } else if (item.action === 'reset') {
+                            Lampa.Timeline.update({ hash: hash, percent: 0, time: 0, duration: tl.duration || 0 });
+                            updateVisualProgress();
+                            Lampa.Noty.show('Тайм-код сброшен');
+                        } else if (item.action === 'copy') {
+                            if (Lampa.Utils && Lampa.Utils.copyTextToClipboard) {
+                                Lampa.Utils.copyTextToClipboard(playUrl, function () {
+                                    Lampa.Noty.show('Ссылка скопирована');
+                                }, function () {
+                                    Lampa.Noty.show('Не удалось скопировать ссылку');
+                                });
+                            }
+                        } else if (item.action === 'clear_marks') {
+                            clearAllTimelines(true);
+                        } else if (item.action === 'clear_timelines') {
+                            clearAllTimelines(false);
+                        } else if (item.action === 'refine_title') {
+                            openSearchMenu();
+                            return;
+                        }
+
+                        Lampa.Controller.toggle('content');
+                    },
+                    onBack: function () { Lampa.Controller.toggle('content'); }
+                });
+            });
+
+            return card;
+        };
+        
+                function applySearchTitle(newTitle) {
+            if (!newTitle) return;
+            if (!currentData) currentData = {};
+            customSearchTitle = newTitle;
+
+            var movie = object.movie || {};
+            var kp_id = movie.kinopoisk_id || '';
+            var imdb_id = movie.imdb_id || '';
+            var url = BACKEND_URL + '/api/collaps?kp=' + encodeURIComponent(kp_id) + '&imdb=' + encodeURIComponent(imdb_id) + '&title=' + encodeURIComponent(newTitle);
+            self.load(url);
+        }
+
+        function openRefineMenu() {
+            var m = object.movie || {};
+            var ruTitle = m.title || m.name || '';
+            var origTitle = m.original_title || m.original_name || '';
+            var relDate = m.release_date || m.first_air_date || '';
+            var year = relDate ? String(relDate).slice(0, 4) : '';
+            var activeTitle = getMovieTitle();
+
+            var items = [
+                { title: 'Указать название', action: 'custom' },
+                { title: 'Глобальный поиск', action: 'global' }
+            ];
+
+            var altNames = [];
+            if (ruTitle) altNames.push(ruTitle);
+            if (origTitle && origTitle !== ruTitle) altNames.push(origTitle);
+
+            if (altNames.length) {
+                items.push({ title: 'Другие названия', separator: true });
+                altNames.forEach(function (name) {
+                    items.push({ title: name, val: name, selected: name === activeTitle });
+                });
+            }
+
+            var combos = [];
+            if (ruTitle) {
+                combos.push(ruTitle);
+                if (year) combos.push(ruTitle + ' ' + year);
+            }
+            if (ruTitle && origTitle && origTitle !== ruTitle) {
+                combos.push(ruTitle + ' ' + origTitle);
+                if (year) combos.push(ruTitle + ' ' + origTitle + ' ' + year);
+            }
+            if (origTitle && origTitle !== ruTitle) {
+                combos.push(origTitle);
+                if (year) combos.push(origTitle + ' ' + year);
+            }
+
+            if (combos.length) {
+                items.push({ title: 'Комбинации', separator: true });
+                combos.forEach(function (c) {
+                    items.push({ title: c, val: c });
+                });
+            }
+
+            Lampa.Select.show({
+                title: 'Уточнить',
+                items: items,
+                onSelect: function (item) {
+                    if (item.action === 'custom') {
+                        Lampa.Input.edit({
+                            title: 'Указать название',
+                            value: activeTitle,
+                            free: true,
+                            nosave: true
+                        }, function (newVal) {
+                            if (newVal) applySearchTitle(newVal);
+                            Lampa.Controller.toggle('content');
+                        });
+                        return;
+                    } else if (item.action === 'global') {
+                        Lampa.Search.open({ input: activeTitle });
+                        return;
+                    } else if (item.val) {
+                        applySearchTitle(item.val);
+                    }
+                    Lampa.Controller.toggle('content');
+                },
+                onBack: function () { Lampa.Controller.toggle('content'); }
+            });
+        }
+
+        this.buildMovie = function (data) {
+            scroll.clear();
+            last_focus = null;
+
+            var hasDash = data.variants.some(function (v) { return Boolean(v.dash); });
+            if (!hasDash) selectedFormat = '720p';
+
+            this.renderHeader({
+                onRefresh: function () { this.buildMovie(data); }.bind(this)
+            });
+
+            var hash = Lampa.Utils.hash(object.movie.id + '_collaps_movie');
+            var movieTitle = getMovieTitle();
+
+            data.variants.forEach(function (v, idx) {
+                var useDash = (selectedFormat === '1080p' && v.dash);
+                var playUrl = useDash ? v.dash : (v.url || v.hls || '');
+                var qLabel = useDash ? '1080p DASH' : '720p HLS • Смотреть';
+
+                var card = this.createCard((idx + 1) + '. ' + v.voice, qLabel, hash, playUrl, function (timeline) {
+                    Lampa.Player.play({
+                        title: movieTitle + ' (' + v.voice + ')',
+                        url: playUrl,
+                        subtitles: data.subtitles || [],
+                        timeline: timeline
+                    });
+                });
+                scroll.append(card);
+            }.bind(this));
+
+            this.start();
+        };
+        this.renderSerial = function () {
+            scroll.clear();
+            filterBar.empty();
+            last_focus = null;
+
+            var seasons = currentData.seasons;
+            var curSeason = seasons[selectedSeasonIdx] || seasons[0];
+            var episodes = curSeason.episodes || [];
+            var voices = (episodes[0] && episodes[0].voices && episodes[0].voices.length)
+                ? episodes[0].voices
+                : [{ name: 'По умолчанию', stream_idx: 0 }];
+
+            if (!voices[selectedVoiceIdx]) selectedVoiceIdx = 0;
+            var curVoice = voices[selectedVoiceIdx];
+
+            var hasDash = Boolean(episodes[0] && episodes[0].dash);
+            if (!hasDash) selectedFormat = '720p';
+
+            var seasonNum = curSeason.season || 1;
+            var filterBadge = 'Сезон ' + seasonNum + ', ' + curVoice.name;
+            var sourceName = (selectedFormat === '1080p' && hasDash) ? 'Collaps DASH' : 'Collaps HLS';
+
+            var openFilterMenu = function () {
+                Lampa.Select.show({
+                    title: 'Фильтр',
+                    items: [
+                        { title: 'Источник', subtitle: sourceName, action: 'source' },
+                        { title: 'Сезон', subtitle: 'Сезон ' + seasonNum, selected: true, action: 'season' },
+                        { title: 'Озвучка', subtitle: curVoice.name, action: 'voice' }
+                    ],
+                    onSelect: function (item) {
+                        if (item.action === 'source') {
+                            var sItems = [];
+                            if (hasDash) sItems.push({ title: 'Collaps DASH (1080p Full HD)', val: '1080p', selected: selectedFormat === '1080p' });
+                            sItems.push({ title: 'Collaps HLS (720p)', val: '720p', selected: selectedFormat === '720p' });
+                            Lampa.Select.show({
+                                title: 'Источник',
+                                items: sItems,
+                                onSelect: function (s) { selectedFormat = s.val; this.renderSerial(); }.bind(this),
+                                onBack: openFilterMenu
+                            });
+                        } else if (item.action === 'season') {
+                            Lampa.Select.show({
+                                title: 'Сезон',
+                                items: seasons.map(function (s, i) {
+                                    return { title: 'Сезон ' + (s.season || 1), index: i, selected: i === selectedSeasonIdx };
+                                }),
+                                onSelect: function (s) { selectedSeasonIdx = s.index; this.renderSerial(); }.bind(this),
+                                onBack: openFilterMenu
+                            });
+                        } else if (item.action === 'voice') {
+                            Lampa.Select.show({
+                                title: 'Озвучка',
+                                items: voices.map(function (v, i) {
+                                    return { title: v.name, index: i, selected: i === selectedVoiceIdx };
+                                }),
+                                onSelect: function (v) { selectedVoiceIdx = v.index; this.renderSerial(); }.bind(this),
+                                onBack: openFilterMenu
+                            });
+                        }
+                    }.bind(this),
+                    onBack: function () { Lampa.Controller.toggle('content'); }
+                });
+            }.bind(this);
+
+                this.renderHeader({
+        filterBadge: filterBadge,
+        onOpenFilter: openFilterMenu,
+        onRefresh: this.renderSerial.bind(this)
+    });
+
+
+            var movieTitle = getMovieTitle();
+            var playlist = [];
+
+            episodes.forEach(function (ep) {
+                var eNum = ep.episode || 1;
+                var epTitle = ep.title || ('Серия ' + eNum);
+                var hash = Lampa.Utils.hash(object.movie.id + '_collaps_s' + seasonNum + '_e' + eNum);
+                var timeline = Lampa.Timeline.view(hash);
+
+                var useDash = (selectedFormat === '1080p' && ep.dash);
+                var sep = (ep.hls && ep.hls.indexOf('?') !== -1) ? '&' : '?';
+                var hlsWithAudio = ep.hls ? (ep.hls + sep + 'audio=' + curVoice.stream_idx) : '';
+                var playUrl = (useDash ? ep.dash : hlsWithAudio) || ep.hls || '';
+                var qLabel = useDash ? '1080p DASH' : '720p HLS';
+
+                var videoObj = {
+                    title: movieTitle + ' — С' + seasonNum + 'Э' + eNum + ' (' + curVoice.name + ')',
+                    url: playUrl,
+                    subtitles: ep.subtitles || [],
+                    timeline: timeline
+                };
+                playlist.push(videoObj);
+
+                var card = this.createCard(epTitle, curVoice.name + ' • ' + qLabel, hash, playUrl, function () {
+                    Lampa.Player.play(videoObj);
+                    Lampa.Player.playlist(playlist);
+                });
+                scroll.append(card);
+            }.bind(this));
+
+            this.start();
+        };
+        this.empty = function (text) {
+            scroll.clear();
+            scroll.append($('<div class="selector" style="padding: 30px; opacity: 0.7;">' + text + '</div>'));
+            this.start();
+        };
+
+        this.start = function () {
+            Lampa.Controller.add('content', {
+                toggle: function () {
+                    Lampa.Controller.collectionSet(html);
+                    Lampa.Controller.collectionFocus(last_focus || false, html);
+                },
+                up: function () { if (Navigator.canmove('up')) Navigator.move('up'); },
+                down: function () { if (Navigator.canmove('down')) Navigator.move('down'); },
+                left: function () { if (Navigator.canmove('left')) Navigator.move('left'); },
+                right: function () { if (Navigator.canmove('right')) Navigator.move('right'); },
+                back: function () { Lampa.Activity.backward(); }
+            });
+            Lampa.Controller.toggle('content');
+        };
+
+        this.pause = function () {};
+        this.stop = function () {};
+        this.render = function () { return html; };
+        this.destroy = function () { network.clear(); scroll.destroy(); html.remove(); };
+    }
+
+    function startPlugin() {
+        Lampa.Component.add('my_collaps', MyCollapsComponent);
+
+        Lampa.Listener.follow('full', function (e) {
+            if (e.type == 'complite') {
+                var render = e.object.activity.render();
+                if (render.find('.my-collaps-btn').length) return;
+
+                var btn = $('<div class="full-start__button selector my-collaps-btn"><span>Мой Collaps</span></div>');
+                btn.on('hover:enter', function () {
+                    Lampa.Activity.push({ url: '', title: 'Мой Collaps', component: 'my_collaps', movie: e.data.movie, page: 1 });
+                });
+
+                var target = render.find('.button--book');
+                if (target.length) target.before(btn);
+                else render.find('.full-start-new__buttons, .full-start__buttons').first().append(btn);
+            }
+        });
+    }
+
+    if (window.appready) startPlugin();
+    else Lampa.Listener.follow('app', function (e) { if (e.type == 'ready') startPlugin(); });
+})();
+
+
+
+
+
+
+
+
+
+
+
+
