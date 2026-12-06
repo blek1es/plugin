@@ -9,7 +9,7 @@
         var network = new Lampa.Reguest();
         var scroll = new Lampa.Scroll({ mask: true, over: true, step: 250 });
         var html = $('<div class="online-prestige" style="height: 100%; display: flex; flex-direction: column;"></div>');
-        var filterBar = $('<div class="online-prestige__head" style="display: flex; align-items: center; gap: 8px; padding: 10px 14px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -ms-overflow-style: none;"></div>');
+        var filterBar = $('<div class="online-prestige__head my-collaps-head" style="display: flex; align-items: center; justify-content: flex-start; gap: 0.7em; padding: 0.8em 1.2em; flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; flex-shrink: 0;"></div>');
         var last_focus;
 
         var selectedSeasonIdx = 0;
@@ -28,19 +28,19 @@
         function makeHeadChip(iconHtml, label, badgeText, maxBadgeWidth) {
             var inner = '';
             if (iconHtml) inner += '<span style="display:flex;align-items:center;">' + iconHtml + '</span>';
-            if (label) inner += '<span style="font-size: 1.05em;">' + label + '</span>';
+            if (label) inner += '<span style="font-size: 1em; white-space: nowrap;">' + label + '</span>';
             if (badgeText) {
-                var maxW = maxBadgeWidth || '115px';
-                inner += '<span style="background: rgba(255,255,255,0.2); padding: 2px 7px; border-radius: 5px; font-size: 0.85em; max-width: ' + maxW + '; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block;">' + badgeText + '</span>';
+                var styleMax = maxBadgeWidth ? 'max-width: ' + maxBadgeWidth + ';' : '';
+                inner += '<span class="my-collaps-chip__badge" style="' + styleMax + '">' + badgeText + '</span>';
             }
-            return $('<div class="selector" style="display: inline-flex; align-items: center; gap: 7px; padding: 8px 11px; background: rgba(255,255,255,0.08); border-radius: 9px; cursor: pointer; flex-shrink: 0;">' + inner + '</div>');
+            return $('<div class="selector my-collaps-chip">' + inner + '</div>');
         }
 
         this.renderHeader = function (options) {
             filterBar.empty();
 
-            // 1. Кнопка перехода на карточку фильма (описание, постер, рейтинг)
-            var infoSvg = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"></rect><line x1="8" y1="8" x2="16" y2="8"></line><line x1="8" y1="12" x2="16" y2="12"></line><line x1="8" y1="16" x2="12" y2="16"></line></svg>';
+            // 1. Кнопка перехода на карточку фильма
+            var infoSvg = '<svg width="1.2em" height="1.2em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"></rect><line x1="8" y1="8" x2="16" y2="8"></line><line x1="8" y1="12" x2="16" y2="12"></line><line x1="8" y1="16" x2="12" y2="16"></line></svg>';
             var btnCard = makeHeadChip(infoSvg, '', '');
             btnCard.on('hover:enter', function () {
                 Lampa.Activity.backward();
@@ -48,16 +48,16 @@
             filterBar.append(btnCard);
 
             // 2. Поиск / Уточнить название
-            var searchSvg = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>';
-            var btnSearch = makeHeadChip(searchSvg, '', getMovieTitle(), '95px');
+            var searchSvg = '<svg width="1.15em" height="1.15em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>';
+            var btnSearch = makeHeadChip(searchSvg, '', getMovieTitle(), '16em');
             btnSearch.on('hover:enter', function () {
                 openRefineMenu();
             });
             filterBar.append(btnSearch);
 
-            // 3. Источник
+            // 3. Источник (без обрезания текста)
             var sourceBadge = (selectedFormat === '1080p') ? 'Collaps DASH' : 'Collaps HLS';
-            var btnSource = makeHeadChip('', 'Источник', sourceBadge, '105px');
+            var btnSource = makeHeadChip('', 'Источник', sourceBadge, '');
             btnSource.on('hover:enter', function () {
                 Lampa.Select.show({
                     title: 'Источник',
@@ -74,13 +74,14 @@
             });
             filterBar.append(btnSource);
 
-            // 4. Фильтр
+            // 4. Фильтр (для сериалов)
             if (options.filterBadge) {
-                var btnFilter = makeHeadChip('', 'Фильтр', options.filterBadge, '125px');
+                var btnFilter = makeHeadChip('', 'Фильтр', options.filterBadge, '16em');
                 btnFilter.on('hover:enter', options.onOpenFilter);
                 filterBar.append(btnFilter);
             }
         };
+
         this.create = function () {
             var movie = object.movie || {};
             var kp_id = movie.kinopoisk_id || '';
@@ -149,18 +150,19 @@
         }
 
 
-        this.createCard = function (title, badge, hash, playUrl, onPlay) {
+            this.createCard = function (title, badge, hash, playUrl, onPlay) {
             var self = this;
-            var card = $('<div class="online-prestige__item selector" style="padding: 16px 20px; margin-bottom: 10px; background: rgba(255,255,255,0.08); border-radius: 10px; cursor: pointer; position: relative; overflow: hidden;">' +
-                '<div style="display: flex; justify-content: space-between; align-items: center; gap: 15px;">' +
-                    '<div style="font-size: 1.15em; font-weight: 500; display: flex; align-items: center; gap: 8px;">' +
+            var card = $('<div class="selector my-collaps-card">' +
+                '<div style="display: flex; justify-content: space-between; align-items: center; gap: 1em; width: 100%;">' +
+                    '<div style="font-size: 1.15em; font-weight: 500; display: flex; align-items: center; gap: 0.5em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">' +
                         '<span class="watched-mark" style="display: none; color: #4caf50; font-weight: bold;">✓</span>' +
                         '<span>' + title + '</span>' +
                     '</div>' +
-                    '<div style="opacity: 0.65; font-size: 0.9em; white-space: nowrap;">' + badge + '</div>' +
+                    '<div style="opacity: 0.7; font-size: 0.95em; white-space: nowrap; flex-shrink: 0;">' + badge + '</div>' +
                 '</div>' +
                 '<div class="timeline-bar" style="position: absolute; bottom: 0; left: 0; height: 3px; width: 0%; background: #fff;"></div>' +
             '</div>');
+
 
             function updateVisualProgress() {
                 var tl = Lampa.Timeline.view(hash);
@@ -168,10 +170,10 @@
                 card.find('.timeline-bar').css('width', percent + '%');
                 if (percent >= 90) {
                     card.find('.watched-mark').show();
-                    card.css('opacity', '0.65');
+                    card.addClass('is-watched');
                 } else {
                     card.find('.watched-mark').hide();
-                    card.css('opacity', '1');
+                    card.removeClass('is-watched');
                 }
             }
 
@@ -358,7 +360,8 @@
                 scroll.append(card);
             }.bind(this));
 
-            this.start();
+            scroll.append($('<div style="height: 5.5em; flex-shrink: 0;"></div>'));
+            this.start()
         };
         this.renderSerial = function () {
             scroll.clear();
@@ -462,6 +465,7 @@
                 scroll.append(card);
             }.bind(this));
 
+            scroll.append($('<div style="height: 5.5em; flex-shrink: 0;"></div>'));
             this.start();
         };
         this.empty = function (text) {
@@ -491,7 +495,24 @@
         this.destroy = function () { network.clear(); scroll.destroy(); html.remove(); };
     }
 
-    function startPlugin() {
+        function startPlugin() {
+        if (!$('#my-collaps-styles').length) {
+            $('head').append(
+                '<style id="my-collaps-styles">' +
+                    '.my-collaps-head::-webkit-scrollbar { display: none; }' +
+                    '.my-collaps-head { scrollbar-width: none; -ms-overflow-style: none; }' +
+                    '.my-collaps-chip { display: inline-flex; align-items: center; gap: 0.5em; padding: 0.6em 0.9em; background: rgba(255,255,255,0.1); color: #fff; border-radius: 0.6em; cursor: pointer; flex-shrink: 0; transition: transform 0.15s, background 0.15s; }' +
+                    '.my-collaps-chip.focus { background: #fff !important; color: #000 !important; transform: scale(1.03); }' +
+                    '.my-collaps-chip__badge { background: rgba(255,255,255,0.2); padding: 0.15em 0.5em; border-radius: 0.35em; font-size: 0.9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }' +
+                    '.my-collaps-chip.focus .my-collaps-chip__badge { background: rgba(0,0,0,0.15); color: #000; }' +
+                    '.my-collaps-card { display: block; width: 100%; box-sizing: border-box; padding: 1em 1.25em; margin-bottom: 0.65em; background: rgba(255,255,255,0.08); color: #fff; border-radius: 0.65em; cursor: pointer; position: relative; overflow: hidden; transition: transform 0.15s, background 0.15s; }' +
+                    '.my-collaps-card.is-watched { opacity: 0.65; }' +
+                    '.my-collaps-card.focus, .my-collaps-card.hover { background: #fff !important; color: #000 !important; opacity: 1 !important; transform: scale(1.01); }' +
+                    '.my-collaps-card.focus .timeline-bar, .my-collaps-card.hover .timeline-bar { background: #000 !important; }' +
+                    '</style>'
+            );
+        }
+
         Lampa.Component.add('my_collaps', MyCollapsComponent);
 
         Lampa.Listener.follow('full', function (e) {
@@ -499,17 +520,37 @@
                 var render = e.object.activity.render();
                 if (render.find('.my-collaps-btn').length) return;
 
-                var btn = $('<div class="full-start__button selector my-collaps-btn"><span>Мой Collaps</span></div>');
+                var btn = $(
+                    '<div class="full-start__button selector my-collaps-btn">' +
+                        '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+                            '<rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>' +
+                            '<polygon points="10 8 15 10.5 10 13 10 8" fill="currentColor" stroke="none"></polygon>' +
+                            '<line x1="8" y1="21" x2="16" y2="21"></line>' +
+                            '<line x1="12" y1="17" x2="12" y2="21"></line>' +
+                        '</svg>' +
+                        '<span>Онлайн</span>' +
+                    '</div>'
+                );
+
                 btn.on('hover:enter', function () {
-                    Lampa.Activity.push({ url: '', title: 'Мой Collaps', component: 'my_collaps', movie: e.data.movie, page: 1 });
+                    Lampa.Activity.push({
+                        url: '',
+                        title: 'Онлайн',
+                        component: 'my_collaps',
+                        movie: e.data.movie,
+                        page: 1
+                    });
                 });
 
-                var target = render.find('.button--book');
-                if (target.length) target.before(btn);
-                else render.find('.full-start-new__buttons, .full-start__buttons').first().append(btn);
+                var playBtn = render.find('.button--play');
+                if (playBtn.length) {
+                    playBtn.after(btn);
+                } else {
+                    render.find('.full-start-new__buttons, .full-start__buttons').first().prepend(btn);
+                }
             }
         });
-    }
+    }   
 
     if (window.appready) startPlugin();
     else Lampa.Listener.follow('app', function (e) { if (e.type == 'ready') startPlugin(); });
