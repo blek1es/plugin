@@ -16,6 +16,7 @@ class CollapsBackendHandler(SimpleHTTPRequestHandler):
         self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Methods', 'GET, OPTIONS')
         self.send_header('Access-Control-Allow-Headers', '*')
+        self.send_header('Access-Control-Allow-Private-Network', 'true')
         self.send_header('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges')
         self.send_header('Cache-Control', 'no-store')
         super().end_headers()
@@ -311,7 +312,7 @@ class CollapsBackendHandler(SimpleHTTPRequestHandler):
             return {"error": str(e)}
 
 if __name__ == '__main__':
-    port = int(os.environ.get('PORT', 5500))
+    port = int(os.environ.get('PORT', 7860))
     print(f"Сервер Collaps запущен на порту {port}...")
     ThreadingHTTPServer(('0.0.0.0', port), CollapsBackendHandler).serve_forever()
 
