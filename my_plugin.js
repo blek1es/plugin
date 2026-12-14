@@ -3,7 +3,7 @@
 
 
     // Впишите сюда актуальный адрес туннеля (без слэша в конце)
-    var BACKEND_URL = 'http://localhost:7860'
+    var BACKEND_URL = 'https://plugin-00ts.onrender.com'
 
 
     // Зеркало Rezka. Должно быть в списке зеркал на сервере (REZKA_MIRRORS)
