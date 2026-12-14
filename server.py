@@ -230,6 +230,101 @@ def solve_anubis(session, origin, page_html, requested_url):
     return response.text
 
 
+# ---------------------------------------------------------------------------
+# Anubis на IP хостинга (Render, VPS, дата-центры)
+#
+# С домашнего IP Rezka пускает без проверки, а с сервера отдаёт страницу
+# «Проверяем, что вы не бот!» (Anubis). Проверка может включиться на любой
+# странице и на любом запросе, поэтому ниже единый helper: он замечает
+# challenge, решает proof-of-work и повторяет запрос. Раньше проверка
+# обрабатывалась только в fetch_page и только один раз, а поиск и AJAX
+# (сезоны, потоки) её вообще не умели проходить.
+# ---------------------------------------------------------------------------
+
+REZKA_TRACE = []
+REZKA_DIAG_MODE = False
+
+
+def _trace(entry):
+    if REZKA_DIAG_MODE and len(REZKA_TRACE) < 120:
+        entry = dict(entry)
+        entry['t'] = round(time.time(), 3)
+        REZKA_TRACE.append(entry)
+
+
+def page_title(page_html):
+    match = re.search(r'<title>(.*?)</title>', page_html or '', re.S)
+    return strip_tags(match.group(1))[:160] if match else ''
+
+
+def is_anubis_page(text):
+    if not text:
+        return False
+    if 'anubis_challenge' in text:
+        return True
+    return 'Проверяем, что вы не бот' in text and '/.within.website/' in text
+
+
+class RezkaAnswer:
+    # Готовый HTML, полученный сразу из pass-challenge (без лишнего запроса)
+    def __init__(self, text, url='', status_code=200):
+        self.text = text or ''
+        self.url = url
+        self.status_code = status_code
+
+    def json(self):
+        return json.loads(self.text)
+
+
+def rezka_http(domain, session, method, url, headers=None, params=None, data=None,
+               timeout=25, use_solved=False, attempts=4):
+    # GET/POST к Rezka, который сам проходит проверку Anubis.
+    # use_solved=True — можно вернуть HTML прямо из pass-challenge (экономит
+    # запрос и помогает, когда cookie не успевает примениться). Для AJAX/POST
+    # всегда повторяем исходный запрос.
+    last_error = ''
+    last_title = ''
+    for attempt in range(attempts):
+        started = time.time()
+        try:
+            if method == 'GET':
+                response = session.get(url, headers=headers, params=params, timeout=timeout, allow_redirects=True)
+            else:
+                response = session.post(url, headers=headers, params=params, data=data, timeout=timeout, allow_redirects=True)
+        except requests.RequestException as exc:
+            last_error = str(exc)
+            _trace({'step': 'http', 'method': method, 'url': url, 'attempt': attempt + 1, 'error': str(exc)})
+            time.sleep(0.4)
+            continue
+
+        text = response.text or ''
+        challenged = is_anubis_page(text)
+        _trace({'step': 'http', 'method': method, 'url': url, 'attempt': attempt + 1,
+                'status': response.status_code, 'bytes': len(text), 'title': page_title(text),
+                'anubis': challenged, 'ms': int((time.time() - started) * 1000)})
+        if not challenged:
+            return response
+
+        last_title = page_title(text)
+        try:
+            solved = solve_anubis(session, domain, text, url)
+        except RezkaError as exc:
+            last_error = str(exc)
+            _trace({'step': 'solve', 'attempt': attempt + 1, 'error': str(exc)})
+            time.sleep(0.3)
+            continue
+
+        _trace({'step': 'solve', 'attempt': attempt + 1, 'bytes': len(solved or ''),
+                'title': page_title(solved), 'anubis': is_anubis_page(solved),
+                'cookies': list(session.cookies.keys())})
+        if use_solved and solved and not is_anubis_page(solved) and len(solved) > 1500:
+            return RezkaAnswer(solved, url, 200)
+        last_error = 'Rezka вернула проверочную страницу Anubis «%s» после решения задачи' % (last_title or 'без заголовка')
+        time.sleep(0.3)
+
+    raise RezkaError(last_error or 'Rezka не отвечает')
+
+
 def fetch_page(domain, path_or_url, referer=None, attempts=2):
     session = get_session(domain)
     url = path_or_url
@@ -248,25 +343,21 @@ def fetch_page(domain, path_or_url, referer=None, attempts=2):
             url += '?' + parsed_url.query
 
     last_error = ''
-    for _ in range(attempts):
+    for attempt in range(attempts):
         try:
-            response = session.get(url, timeout=25, headers={'Referer': referer or domain + '/'})
-        except requests.RequestException as exc:
+            response = rezka_http(
+                domain, session, 'GET', url,
+                headers={
+                    'Referer': referer or domain + '/',
+                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                },
+                timeout=25, use_solved=True,
+            )
+            if is_anubis_page(response.text):
+                raise RezkaError('Rezka вернула проверочную страницу Anubis вместо «%s»' % page_title(response.text))
+            return response.text, url
+        except RezkaError as exc:
             last_error = str(exc)
-            continue
-
-        if 'anubis_challenge' in response.text:
-            try:
-                html_text = solve_anubis(session, domain, response.text, url)
-                if 'anubis_challenge' in html_text or len(html_text) < 5000:
-                    retry = session.get(url, timeout=25)
-                    html_text = retry.text
-                return html_text, url
-            except RezkaError as exc:
-                last_error = str(exc)
-                continue
-
-        return response.text, response.url
 
     raise RezkaError(last_error or 'Rezka не отвечает')
 
@@ -276,13 +367,17 @@ def search_items(domain, query):
         return []
     session = get_session(domain)
     try:
-        response = session.get(
-            domain + '/engine/ajax/search.php',
+        # поиск тоже может получить Anubis-заглушку — проходим её и повторяем
+        response = rezka_http(
+            domain, session, 'GET', domain + '/engine/ajax/search.php',
             params={'q': query},
             headers={'Referer': domain + '/', 'X-Requested-With': 'XMLHttpRequest'},
             timeout=20,
         )
-    except requests.RequestException:
+    except (requests.RequestException, RezkaError):
+        return []
+
+    if is_anubis_page(response.text):
         return []
 
     text = html.unescape(response.text or '')
@@ -295,8 +390,16 @@ def search_items(domain, query):
         full = re.sub(r'<[^>]+>', ' ', inner)
         full = re.sub(r'\s+', ' ', html.unescape(full)).strip()
         year_match = re.search(r'\b(19|20)\d{2}\b', full)
+        absolute_url = link if link.startswith('http') else domain + link
+        # В Anubis-заглушке есть ссылки-ловушки (honeypot) и ссылки на сайт
+        # Anubis. Раньше search_items принимал их за результаты поиска и
+        # затем падал на разборе страницы. Такие ссылки пропускаем.
+        if '/.within.website/' in absolute_url or 'honeypot' in absolute_url:
+            continue
+        if urllib.parse.urlparse(absolute_url).netloc.lower() != urllib.parse.urlparse(domain).netloc.lower():
+            continue
         items.append({
-            'url': link if link.startswith('http') else domain + link,
+            'url': absolute_url,
             'title': title,
             'full': full,
             'year': year_match.group(0) if year_match else '',
@@ -349,7 +452,11 @@ def strip_tags(value):
 def parse_page(page_html, page_url):
     init = re.search(r'initCDN(Series|Movies)Events\(\s*(\d+)\s*,\s*(\d+)', page_html)
     if not init:
-        raise RezkaError('Rezka не отдала данные плеера (возможно, изменилась разметка)')
+        title = page_title(page_html)
+        lowered = (page_html or '').lower()
+        if 'loginform' in lowered or 'вход на hdrezka' in title.lower():
+            raise RezkaError('Rezka требует вход в аккаунт с этого IP сервера (страница «%s»)' % (title or 'вход'))
+        raise RezkaError('Rezka не отдала данные плеера: пришла страница «%s», %d байт. Если это Anubis, вход или блокировка — проблема в IP сервера, а не в разметке' % (title or 'без заголовка', len(page_html or '')))
 
     is_series = init.group(1) == 'Series'
     film_id = init.group(2)
@@ -429,8 +536,8 @@ def fetch_episodes(domain, page, translator_id):
         'favs': page.get('favs') or '',
     }
     try:
-        response = session.post(
-            domain + '/ajax/get_cdn_series/',
+        response = rezka_http(
+            domain, session, 'POST', domain + '/ajax/get_cdn_series/',
             params={'t': int(time.time() * 1000)},
             data=data,
             headers={
@@ -441,7 +548,7 @@ def fetch_episodes(domain, page, translator_id):
             timeout=30,
         )
         payload = response.json()
-    except (requests.RequestException, ValueError) as exc:
+    except (requests.RequestException, RezkaError, ValueError) as exc:
         raise RezkaError('Rezka не отдала список серий: %s' % exc)
 
     if not isinstance(payload, dict) or not payload.get('success'):
@@ -551,8 +658,8 @@ def resolve_stream(domain, page_url, film_id, favs, translator_id, action,
         data.update({'is_camrip': flags.get('camrip', 0), 'is_ads': flags.get('ads', 0), 'is_director': flags.get('director', 0)})
 
     try:
-        response = session.post(
-            domain + '/ajax/get_cdn_series/',
+        response = rezka_http(
+            domain, session, 'POST', domain + '/ajax/get_cdn_series/',
             params={'t': int(time.time() * 1000)},
             data=data,
             headers={
@@ -563,7 +670,7 @@ def resolve_stream(domain, page_url, film_id, favs, translator_id, action,
             timeout=30,
         )
         payload = response.json()
-    except (requests.RequestException, ValueError) as exc:
+    except (requests.RequestException, RezkaError, ValueError) as exc:
         raise RezkaError('Rezka не отдала поток: %s' % exc)
 
     if not isinstance(payload, dict) or not payload.get('success'):
@@ -703,6 +810,40 @@ def is_forbidden_target(url):
     return False
 
 
+def rezka_diag(domain, title, year, is_series):
+    # Диагностика: что именно приходит с IP сервера. Вызывать так:
+    # /api/rezka/diag?title=...&year=...&is_series=1&domain=https://rezka.ag
+    global REZKA_DIAG_MODE
+    del REZKA_TRACE[:]
+    REZKA_DIAG_MODE = True
+    started = time.time()
+    result = {'ok': False, 'domain': domain, 'server_time': time.strftime('%Y-%m-%d %H:%M:%S')}
+    try:
+        for store in (_library_cache, _stream_cache, _season_cache):
+            with _cache_lock:
+                store.clear()
+        library = get_library(domain, title, '', year, is_series)
+        result['ok'] = True
+        result['result'] = {
+            'type': library.get('type'),
+            'title': library.get('title'),
+            'page_url': library.get('page_url'),
+            'translators': len(library.get('translators') or []),
+            'seasons': len(library.get('seasons') or []),
+        }
+    except Exception as exc:
+        result['error'] = str(exc)
+    finally:
+        REZKA_DIAG_MODE = False
+    result['ms'] = int((time.time() - started) * 1000)
+    result['trace'] = list(REZKA_TRACE)
+    try:
+        result['cookies'] = list(get_session(domain).cookies.keys())
+    except Exception:
+        pass
+    return result
+
+
 class CollapsBackendHandler(SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header('Access-Control-Allow-Origin', '*')
@@ -747,6 +888,18 @@ class CollapsBackendHandler(SimpleHTTPRequestHandler):
             domain = clean_domain(params.get('domain', [''])[0]) if params.get('domain') else REZKA_DOMAIN
         except RezkaError as exc:
             self.send_json({'error': str(exc)}, 502)
+            return
+
+        if parsed.path == '/api/rezka/diag':
+            try:
+                self.send_json(rezka_diag(
+                    domain,
+                    params.get('title', [''])[0],
+                    params.get('year', [''])[0],
+                    params.get('is_series', ['0'])[0] in ('1', 'true', 'yes'),
+                ))
+            except Exception as exc:
+                self.send_json({'error': str(exc)}, 502)
             return
 
         if parsed.path == '/api/collaps':
@@ -1429,4 +1582,3 @@ if __name__ == '__main__':
     port = int(os.environ.get('PORT', 7860))
     print(f"Сервер Collaps/Kodik/Rezka запущен на порту {port}, домен Rezka: {REZKA_DOMAIN}...")
     ThreadingHTTPServer(('0.0.0.0', port), CollapsBackendHandler).serve_forever()
-
