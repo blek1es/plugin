@@ -3,16 +3,25 @@
 
 
     // Впишите сюда актуальный адрес туннеля (без слэша в конце)
-    var BACKEND_URL = 'https://plugin-00ts.onrender.com'
+    var BACKEND_URL = 'http://localhost:7860'
+
+
+    // Зеркало Rezka. Должно быть в списке зеркал на сервере (REZKA_MIRRORS)
+    var REZKA_DOMAIN = (
+        window.REZKA_DOMAIN ||
+        (window.Lampa && Lampa.Storage ? Lampa.Storage.get('rezka_domain', '') : '') ||
+        'https://rezka.ag'
+    ).toString().replace(/\/+$/, '');
 
 
     // Выбранный сервис хранится здесь, а не внутри компонента: иначе выбор
     // теряется при переходе с аниме на фильм или сериал
     var sharedService = 'collaps';
 
+
     try {
         var storedService = Lampa.Storage.get('collaps_service', 'collaps');
-        if (storedService === 'kodik' || storedService === 'collaps') sharedService = storedService;
+        if (storedService === 'kodik' || storedService === 'collaps' || storedService === 'rezka') sharedService = storedService;
     } catch (e) {
         sharedService = 'collaps';
     }
@@ -29,28 +38,76 @@
 
         var selectedSeasonIdx = 0;
         var selectedVoiceIdx = 0;
+        // Качество Collaps: '1080p' - DASH, '720p' - HLS. Выбирается только
+        // в меню «Источник» (как в проекте v6)
         var selectedFormat = '1080p';
         var currentData = null;
         var customSearchTitle = '';
 
-        // Текущий сервис: collaps | kodik
+
+        // Текущий сервис: collaps | kodik | rezka
         var selectedService = sharedService;
         var selectedSeasonNum = 0;
         var selectedVoiceId = '';
+        // Качество для серверных источников (сейчас используется только Rezka)
+        var selectedQuality = '';
         var headerOptions = null;
 
+
+        // Состояние Rezka (перенесено из rezka.js, проект 2): библиотека
+        // приходит с /api/rezka, а поток резолвится лениво при нажатии
+        var rezkaData = null;
+        var rezkaTranslator = '';
+        var rezkaSeasons = [];
+        var rezkaSeasonIdx = 0;
+
+
         function setService(name) {
-            if (name !== 'kodik' && name !== 'collaps') return;
+            if (['kodik', 'collaps', 'rezka'].indexOf(name) === -1) return;
             if (name === selectedService) return;
+
 
             selectedService = name;
             sharedService = name;
+
 
             // Озвучка и сезон у Collaps и Kodik разные, поэтому сбрасываем
             selectedSeasonNum = 0;
             selectedVoiceId = '';
 
+
             try { Lampa.Storage.set('collaps_service', name); } catch (e) {}
+        }
+
+
+        // Данные Collaps уже загружены и их можно перерисовать без запроса
+        function canRerenderCollaps() {
+            return selectedService === 'collaps' && currentData && !currentData.service &&
+                ((currentData.type === 'serial' && currentData.seasons && currentData.seasons.length) || currentData.variants);
+        }
+
+
+        // Единая точка выбора источника: 'dash' | 'hls' | 'kodik' | 'rezka'.
+        // Переключение DASH <-> HLS внутри Collaps не ходит на сервер,
+        // а просто перерисовывает список с новым форматом (как в v6).
+        function pickSource(action) {
+            var rerender = (action === 'dash' || action === 'hls') && canRerenderCollaps();
+
+
+            if (action === 'kodik' || action === 'rezka') {
+                setService(action);
+            } else {
+                setService('collaps');
+                selectedFormat = action === 'dash' ? '1080p' : '720p';
+            }
+
+
+            if (rerender) {
+                if (currentData.type === 'serial' && currentData.seasons && currentData.seasons.length) self.renderSerial();
+                else self.buildMovie(currentData);
+            } else {
+                self.load(buildUrl(), false);
+            }
         }
 
 
@@ -69,17 +126,133 @@
             var imdb_id = movie.imdb_id || '';
             var url;
 
+
             if (selectedService === 'kodik') {
                 url = BACKEND_URL + '/api/kodik?kp=' + encodeURIComponent(kp_id) + '&imdb=' + encodeURIComponent(imdb_id);
                 if (customSearchTitle) url += '&title=' + encodeURIComponent(customSearchTitle);
                 if (selectedVoiceId) url += '&voice=' + encodeURIComponent(selectedVoiceId);
                 if (selectedSeasonNum) url += '&season=' + encodeURIComponent(selectedSeasonNum);
+            } else if (selectedService === 'rezka') {
+                // Rezka ищет по названию: отдаём серверу название, оригинал,
+                // год и тип - он сам найдёт страницу и переводы
+                var rezkaTitle = customSearchTitle || movie.title || movie.name || movie.original_title || movie.original_name || '';
+                var rezkaYear = (movie.release_date || movie.first_air_date || '').slice(0, 4);
+                var rezkaSeries = (movie.name || movie.first_air_date) ? '1' : '0';
+                url = BACKEND_URL + '/api/rezka?title=' + encodeURIComponent(rezkaTitle)
+                    + '&original_title=' + encodeURIComponent(movie.original_title || movie.original_name || '')
+                    + '&year=' + encodeURIComponent(rezkaYear)
+                    + '&is_series=' + rezkaSeries
+                    + '&domain=' + encodeURIComponent(REZKA_DOMAIN);
             } else {
                 url = BACKEND_URL + '/api/collaps?kp=' + encodeURIComponent(kp_id) + '&imdb=' + encodeURIComponent(imdb_id);
                 if (customSearchTitle) url += '&title=' + encodeURIComponent(customSearchTitle);
             }
 
+
+            // Качество для серверных источников (у Collaps его нет: там формат
+            // выбирается в меню «Источник»)
+            if (selectedQuality && selectedService !== 'collaps') {
+                url += '&quality=' + encodeURIComponent(selectedQuality);
+            }
+
+
             return url;
+        }
+
+
+        // Запуск плеера. Карту качеств (playData.quality) мы НЕ передаём:
+        // иначе Lampa при старте подменяет выбранную ссылку своей по настройке
+        // «Качество по умолчанию», и выбор DASH/HLS не работает.
+        function playWithQuality(playData) {
+            Lampa.Player.play(playData);
+        }
+
+
+        // --- Rezka: хелперы (из rezka.js, проект 2) --------------------------
+
+
+        // Тайм-коды Rezka храним отдельно, чтобы не смешивать с Collaps/Kodik
+        function hashPrefix() {
+            return selectedService === 'rezka' ? '_rezka_' : '_collaps_';
+        }
+
+
+        function currentRezkaTranslator() {
+            var list = (rezkaData && rezkaData.translators) || [];
+            for (var i = 0; i < list.length; i++) {
+                if (String(list[i].id) === String(rezkaTranslator)) return list[i];
+            }
+            return list[0] || { id: '', name: 'Перевод' };
+        }
+
+
+        // Прямая ссылка /play (302 на поток) - для копирования и плейлиста
+        function rezkaPlayUrl(params) {
+            var all = {
+                url: rezkaData.page_url,
+                film_id: rezkaData.film_id,
+                favs: rezkaData.favs || '',
+                domain: REZKA_DOMAIN,
+                quality: selectedQuality ? selectedQuality.replace('p', '') : 'auto'
+            };
+            for (var key in params) {
+                if (Object.prototype.hasOwnProperty.call(params, key)) all[key] = params[key];
+            }
+            var query = [];
+            for (var k in all) {
+                if (Object.prototype.hasOwnProperty.call(all, k) && all[k] !== '' && all[k] !== null && typeof all[k] !== 'undefined') {
+                    query.push(encodeURIComponent(k) + '=' + encodeURIComponent(all[k]));
+                }
+            }
+            return BACKEND_URL + '/play?' + query.join('&');
+        }
+
+
+        function rezkaRequest(path, params, ok, fail) {
+            var query = [];
+            for (var key in params) {
+                if (Object.prototype.hasOwnProperty.call(params, key) && params[key] !== '' && params[key] !== null && typeof params[key] !== 'undefined') {
+                    query.push(encodeURIComponent(key) + '=' + encodeURIComponent(params[key]));
+                }
+            }
+            var url = BACKEND_URL + path + (query.length ? ('?' + query.join('&')) : '');
+            network.native(url, function (raw) {
+                var data = raw;
+                if (typeof raw === 'string') {
+                    try { data = JSON.parse(raw); } catch (e) { data = null; }
+                }
+                if (!data) return fail('Сервер Rezka вернул некорректный ответ');
+                if (data.error) return fail(data.error);
+                ok(data);
+            }, function () {
+                fail('Нет связи с сервером Rezka');
+            });
+        }
+
+
+        // Ленивый резолв потока: сначала /api/rezka/stream, потом плеер
+        function playResolvedRezka(video, playlist) {
+            self.activity.loader(true);
+            rezkaRequest('/api/rezka/stream', video.resolveParams, function (stream) {
+                self.activity.loader(false);
+                if (!stream.proxied) {
+                    Lampa.Noty.show('Rezka не отдала ссылку на поток');
+                    return;
+                }
+                video.url = stream.proxied;
+                Lampa.Player.play(video);
+                if (playlist) Lampa.Player.playlist(playlist);
+            }, function (error) {
+                self.activity.loader(false);
+                Lampa.Noty.show('Rezka: ' + error);
+            });
+        }
+
+
+        function loadingCard(text) {
+            var box = $('<div class="my-collaps-loading"><div class="my-collaps-spinner"></div></div>');
+            box.append($('<div></div>').text(text));
+            return box;
         }
 
 
@@ -118,10 +291,12 @@
             filterBar.append(btnSearch);
 
 
-            // 3. Источник: Collaps DASH / Collaps HLS / Kodik
+            // 3. Источник (и качество Collaps): Collaps DASH / Collaps HLS / Kodik / Rezka
             var sourceBadge = (selectedService === 'kodik')
                 ? 'Kodik'
-                : ((selectedFormat === '1080p') ? 'Collaps DASH' : 'Collaps HLS');
+                : ((selectedService === 'rezka')
+                    ? 'Rezka'
+                    : ((selectedFormat === '1080p') ? 'Collaps DASH' : 'Collaps HLS'));
             var btnSource = makeHeadChip('', 'Источник', sourceBadge, '');
             btnSource.on('hover:enter', function () {
                 Lampa.Select.show({
@@ -129,21 +304,48 @@
                     items: [
                         { title: 'Collaps DASH (1080p)', action: 'dash', selected: selectedService === 'collaps' && selectedFormat === '1080p' },
                         { title: 'Collaps HLS (720p)', action: 'hls', selected: selectedService === 'collaps' && selectedFormat === '720p' },
-                        { title: 'Kodik', action: 'kodik', selected: selectedService === 'kodik' }
+                        { title: 'Kodik', action: 'kodik', selected: selectedService === 'kodik' },
+                        { title: 'Rezka', action: 'rezka', selected: selectedService === 'rezka' }
                     ],
-                        onSelect: function (item) {
-                        if (item.action === 'kodik') {
-                            setService('kodik');
-                        } else {
-                            setService('collaps');
-                            selectedFormat = item.action === 'dash' ? '1080p' : '720p';
-                        }
-                        options.onRefresh();
+                    onSelect: function (item) {
+                        pickSource(item.action);
                     },
                     onBack: function () { Lampa.Controller.toggle('content'); }
                 });
             });
             filterBar.append(btnSource);
+
+
+            // 3.2 Качество - только для Rezka. У Collaps качество выбирается
+            // в «Источник», у Kodik сервер параметр качества не использует.
+            if (selectedService === 'rezka') {
+                var btnQuality = makeHeadChip('', 'Качество', selectedQuality || 'Авто', '');
+                btnQuality.on('hover:enter', function () {
+                    Lampa.Select.show({
+                        title: 'Качество',
+                        items: [
+                            { title: 'Авто (лучшее)', val: '', selected: !selectedQuality },
+                            { title: '1920x1080', val: '1080p', selected: selectedQuality === '1080p' },
+                            { title: '1280x720', val: '720p', selected: selectedQuality === '720p' },
+                            { title: '854x480', val: '480p', selected: selectedQuality === '480p' },
+                            { title: '640x360', val: '360p', selected: selectedQuality === '360p' }
+                        ],
+                        onSelect: function (item) {
+                            selectedQuality = item.val;
+                            // У Rezka поток резолвится при нажатии на серию/фильм,
+                            // поэтому достаточно перерисовать список
+                            if (rezkaData) {
+                                if (rezkaData.type === 'serial') self.renderRezkaSerial();
+                                else self.renderRezkaMovie();
+                            } else {
+                                options.onRefresh();
+                            }
+                        },
+                        onBack: function () { Lampa.Controller.toggle('content'); }
+                    });
+                });
+                filterBar.append(btnQuality);
+            }
 
 
             // 4. Фильтр (для сериалов)
@@ -164,6 +366,7 @@
             scroll.render().css({ 'overflow-y': 'auto', '-webkit-overflow-scrolling': 'touch', 'touch-action': 'pan-y' });
             html.append(filterBar).append(scroll.render());
 
+
             // Шапка рисуется сразу: чип «Источник» должен быть доступен
             // даже если запрос упал и данные ещё не пришли
             this.renderHeader({
@@ -171,7 +374,13 @@
             });
 
 
-            if (!kp_id && !imdb_id && !customSearchTitle) {
+            if (selectedService === 'rezka') {
+                // Rezka ищет по названию, Kinopoisk/IMDb ID не нужны
+                if (!customSearchTitle && !movie.title && !movie.name && !movie.original_title && !movie.original_name) {
+                    this.empty('У фильма нет названия для поиска на Rezka');
+                    return this.render();
+                }
+            } else if (!kp_id && !imdb_id && !customSearchTitle) {
                 this.empty('У фильма нет Kinopoisk или IMDb ID');
                 return this.render();
             }
@@ -184,6 +393,7 @@
 
         this.load = function (url, allowFallback) {
             if (typeof allowFallback !== 'boolean') allowFallback = true;
+
 
             var component = this;
             this.activity.loader(true);
@@ -201,6 +411,7 @@
                     return component.load(buildUrl(), false);
                 }
 
+
                 component.empty(message);
             }
 
@@ -214,12 +425,29 @@
 
                 currentData = data;
 
+
                 if (data.service) setService(data.service);
                 if (typeof data.voice_index === 'number') selectedVoiceIdx = data.voice_index;
                 if (data.season) selectedSeasonNum = data.season;
                 if (data.service === 'kodik') selectedSeasonIdx = 0;
 
-                if (data.type === 'serial' && data.seasons && data.seasons.length) {
+
+                if (data.service === 'rezka') {
+                    // Библиотека Rezka: переводы, сезоны и серии без потоков
+                    rezkaData = data;
+                    rezkaTranslator = String(data.translator || (data.translators && data.translators[0] && data.translators[0].id) || '');
+                    rezkaSeasons = data.seasons || [];
+                    rezkaSeasonIdx = 0;
+                    if (data.type === 'serial' && rezkaSeasons.length) {
+                        this.renderRezkaSerial();
+                    } else if (data.type === 'movie') {
+                        this.renderRezkaMovie();
+                    } else if (data.type === 'serial') {
+                        this.empty(data.warning || 'Rezka не отдала список серий для этого сериала');
+                    } else {
+                        this.empty('Rezka не нашла видеопоток');
+                    }
+                } else if (data.type === 'serial' && data.seasons && data.seasons.length) {
                     this.renderSerial();
                 } else if (data.variants) {
                     this.buildMovie(data);
@@ -237,6 +465,9 @@
             if (!currentData) return;
 
 
+            var prefix = hashPrefix();
+
+
             function processHash(h) {
                 var tl = Lampa.Timeline.view(h);
                 if (!onlyWatched || (tl.percent || 0) >= 90) {
@@ -245,18 +476,23 @@
             }
 
 
-            if (currentData.type === 'serial' && currentData.seasons) {
-                currentData.seasons.forEach(function (s) {
+            var seasonsList = (selectedService === 'rezka') ? rezkaSeasons : (currentData.seasons || []);
+
+
+            if (currentData.type === 'serial' && seasonsList.length) {
+                seasonsList.forEach(function (s) {
                     var sNum = s.season || 1;
                     (s.episodes || []).forEach(function (ep) {
                         var eNum = ep.episode || 1;
-                        processHash(Lampa.Utils.hash(object.movie.id + '_collaps_s' + sNum + '_e' + eNum));
+                        processHash(Lampa.Utils.hash(object.movie.id + prefix + 's' + sNum + '_e' + eNum));
                     });
                 });
-                self.renderSerial();
+                if (selectedService === 'rezka') self.renderRezkaSerial();
+                else self.renderSerial();
             } else {
-                processHash(Lampa.Utils.hash(object.movie.id + '_collaps_movie'));
-                if (currentData.variants) self.buildMovie(currentData);
+                processHash(Lampa.Utils.hash(object.movie.id + prefix + 'movie'));
+                if (selectedService === 'rezka') self.renderRezkaMovie();
+                else if (currentData.variants) self.buildMovie(currentData);
             }
 
 
@@ -462,7 +698,7 @@
 
 
             var hasDash = data.variants.some(function (v) { return Boolean(v.dash); });
-            if (!hasDash && selectedService !== 'kodik') selectedFormat = '720p';
+            if (!hasDash && selectedService === 'collaps') selectedFormat = '720p';
 
 
             this.renderHeader({
@@ -475,13 +711,17 @@
 
 
             data.variants.forEach(function (v, idx) {
-                var useDash = (selectedFormat === '1080p' && v.dash);
+                var useDash = (selectedService === 'collaps' && selectedFormat === '1080p' && v.dash);
                 var playUrl = useDash ? v.dash : (v.url || v.hls || '');
-                var qLabel = useDash ? '1080p DASH' : (selectedService === 'kodik' ? 'Kodik • Смотреть' : '720p HLS • Смотреть');
+                var qLabel = useDash
+                    ? '1080p DASH'
+                    : (selectedService === 'collaps' ? '720p HLS • Смотреть' : (selectedService === 'kodik' ? 'Kodik • Смотреть' : 'Rezka • Смотреть'));
 
 
                 var card = this.createCard((idx + 1) + '. ' + v.voice, qLabel, hash, playUrl, function (timeline) {
-                    Lampa.Player.play({
+                    // Передаём в плеер ровно ту ссылку, которую выбрал пользователь
+                    // (без карты quality - иначе Lampa её подменит)
+                    playWithQuality({
                         title: movieTitle + ' (' + v.voice + ')',
                         url: playUrl,
                         subtitles: data.subtitles || [],
@@ -516,14 +756,16 @@
 
 
             var hasDash = Boolean(episodes[0] && episodes[0].dash);
-            if (!hasDash && selectedService !== 'kodik') selectedFormat = '720p';
+            if (!hasDash && selectedService === 'collaps') selectedFormat = '720p';
 
 
             var seasonNum = curSeason.season || 1;
             var filterBadge = 'Сезон ' + seasonNum + ', ' + curVoice.name;
-            var sourceName = (selectedService === 'kodik')
-                ? 'Kodik'
-                : ((selectedFormat === '1080p' && hasDash) ? 'Collaps DASH' : 'Collaps HLS');
+            var sourceName = (selectedService === 'rezka')
+                ? 'Rezka'
+                : ((selectedService === 'kodik')
+                    ? 'Kodik'
+                    : ((selectedFormat === '1080p' && hasDash) ? 'Collaps DASH' : 'Collaps HLS'));
 
 
             var openFilterMenu = function () {
@@ -539,19 +781,14 @@
                             var sItems = [
                                 { title: 'Collaps DASH (1080p Full HD)', action: 'dash', selected: selectedService === 'collaps' && selectedFormat === '1080p' },
                                 { title: 'Collaps HLS (720p)', action: 'hls', selected: selectedService === 'collaps' && selectedFormat === '720p' },
-                                { title: 'Kodik', action: 'kodik', selected: selectedService === 'kodik' }
+                                { title: 'Kodik', action: 'kodik', selected: selectedService === 'kodik' },
+                                { title: 'Rezka', action: 'rezka', selected: selectedService === 'rezka' }
                             ];
                             Lampa.Select.show({
                                 title: 'Источник',
                                 items: sItems,
                                 onSelect: function (s) {
-                                    if (s.action === 'kodik') {
-                                        setService('kodik');
-                                    } else {
-                                        setService('collaps');
-                                        selectedFormat = s.action === 'dash' ? '1080p' : '720p';
-                                    }
-                                    self.load(buildUrl(), false);
+                                    pickSource(s.action);
                                 },
                                 onBack: openFilterMenu
                             });
@@ -622,21 +859,28 @@
                 var timeline = Lampa.Timeline.view(hash);
 
 
-                var useDash = (selectedService !== 'kodik' && selectedFormat === '1080p' && ep.dash);
+                var collaps = (selectedService === 'collaps');
+                var useDash = (collaps && selectedFormat === '1080p' && ep.dash);
                 var playUrl;
 
-                if (selectedService === 'kodik') {
-                    // У Kodik ссылка уже привязана к выбранной озвучке
-                    playUrl = ep.hls || '';
-                } else {
+
+                if (collaps) {
                     var sep = (ep.hls && ep.hls.indexOf('?') !== -1) ? '&' : '?';
                     var hlsWithAudio = ep.hls ? (ep.hls + sep + 'audio=' + curVoice.stream_idx) : '';
                     playUrl = (useDash ? ep.dash : hlsWithAudio) || ep.hls || '';
+                } else {
+                    // Kodik: ссылка уже привязана к выбранной озвучке
+                    playUrl = ep.hls || '';
                 }
 
-                var qLabel = useDash ? '1080p DASH' : (selectedService === 'kodik' ? 'Kodik' : '720p HLS');
+
+                var qLabel = useDash
+                    ? '1080p DASH'
+                    : (collaps ? '720p HLS' : (selectedService === 'kodik' ? 'Kodik' : 'Rezka'));
 
 
+                // Карту качеств в плеер не передаём (см. playWithQuality):
+                // формат уже выбран в меню «Источник»
                 var videoObj = {
                     title: movieTitle + ' — С' + seasonNum + 'Э' + eNum + ' (' + curVoice.name + ')',
                     url: playUrl,
@@ -651,7 +895,7 @@
 
 
                 var card = this.createCard(epTitle, curVoice.name + ' • ' + qLabel, hash, playUrl, function () {
-                    Lampa.Player.play(videoObj);
+                    playWithQuality(videoObj);
                     Lampa.Player.playlist(playlist);
                 });
                 scroll.append(card);
@@ -663,9 +907,303 @@
         };
 
 
+        // --- Rezka: рендер фильма (переводы - карточками) --------------------
+        this.renderRezkaMovie = function () {
+            var data = rezkaData;
+            if (!data) return;
+
+
+            scroll.clear();
+            last_focus = null;
+
+
+            this.renderHeader({
+                onRefresh: function () { self.load(buildUrl(), false); }
+            });
+
+
+            var hash = Lampa.Utils.hash(object.movie.id + '_rezka_movie');
+            var title = getMovieTitle();
+
+
+            if (data.region_blocked) {
+                scroll.append($('<div class="my-collaps-warning"></div>').text('Rezka сообщает, что видео недоступно в регионе сервера. Если поток не запустится, попробуйте другое зеркало или сервер в другой стране.'));
+            }
+
+
+            // Сначала озвучки: чисто субтитровые дорожки Rezka часто
+            // требуют отдельного плеера и не дают обычный поток
+            var movieVoices = (data.translators || []).filter(function (item) { return !item.subtitles; });
+            if (!movieVoices.length) movieVoices = data.translators || [];
+
+
+            movieVoices.forEach(function (translator, index) {
+                var badge = (translator.subtitles ? 'Субтитры' : 'Озвучка') + ' • Rezka • ' + (selectedQuality || 'Авто');
+                var playLink = rezkaPlayUrl({
+                    translator: translator.id,
+                    action: 'get_movie',
+                    camrip: translator.camrip || 0,
+                    ads: translator.ads || 0,
+                    director: translator.director || 0
+                });
+
+
+                function playMovie() {
+                    var video = {
+                        title: title + ' (' + translator.name + ')',
+                        url: playLink,
+                        subtitles: [],
+                        timeline: Lampa.Timeline.view(hash),
+                        resolveParams: {
+                            url: data.page_url,
+                            film_id: data.film_id,
+                            favs: data.favs || '',
+                            translator: translator.id,
+                            action: 'get_movie',
+                            quality: selectedQuality ? selectedQuality.replace('p', '') : 'auto',
+                            domain: REZKA_DOMAIN,
+                            camrip: translator.camrip || 0,
+                            ads: translator.ads || 0,
+                            director: translator.director || 0
+                        }
+                    };
+                    playResolvedRezka(video, null);
+                }
+
+
+                var card = self.createCard((index + 1) + '. ' + translator.name, badge, hash, playLink, playMovie);
+                scroll.append(card);
+            });
+
+
+            scroll.append($('<div style="height: 5.5em; flex-shrink: 0;"></div>'));
+            this.start();
+        };
+
+
+        // --- Rezka: рендер сериала (сезоны/серии, переводы через /season) -----
+        this.renderRezkaSerial = function () {
+            var data = rezkaData;
+            if (!data) return;
+
+
+            scroll.clear();
+            last_focus = null;
+
+
+            var translator = currentRezkaTranslator();
+            var season = rezkaSeasons[rezkaSeasonIdx] || rezkaSeasons[0];
+            var seasonNumber = season ? (season.season || 1) : 1;
+            var filterBadge = 'Сезон ' + seasonNumber + ', ' + translator.name;
+
+
+            // Серии у каждого перевода свои, поэтому при смене перевода
+            // запрашиваем сезоны заново (как в rezka.js)
+            var refreshTranslator = function (translatorId) {
+                self.activity.loader(true);
+                scroll.clear();
+                scroll.append(loadingCard('Rezka загружает серии…'));
+
+
+                rezkaRequest('/api/rezka/season', {
+                    url: data.page_url,
+                    translator: translatorId,
+                    domain: REZKA_DOMAIN
+                }, function (response) {
+                    self.activity.loader(false);
+                    if (!response.seasons || !response.seasons.length) {
+                        self.empty('У этой озвучки Rezka нет серий');
+                        return;
+                    }
+                    data.page_url = response.page_url || data.page_url;
+                    data.film_id = response.film_id || data.film_id;
+                    data.favs = response.favs || data.favs;
+                    data.region_blocked = response.region_blocked;
+                    data.translators = response.translators || data.translators;
+                    data.seasons = response.seasons;
+                    rezkaSeasons = response.seasons;
+                    rezkaTranslator = String(translatorId);
+                    rezkaSeasonIdx = 0;
+                    self.renderRezkaSerial();
+                }, function (error) {
+                    self.activity.loader(false);
+                    scroll.clear();
+                    scroll.append(loadingCard('Rezka: ' + error));
+                    scroll.append($('<div style="height: 5.5em; flex-shrink: 0;"></div>'));
+                    self.start();
+                });
+            };
+
+
+            var openFilterMenu = function () {
+                Lampa.Select.show({
+                    title: 'Фильтр',
+                    items: [
+                        { title: 'Источник', subtitle: 'Rezka', action: 'source' },
+                        { title: 'Перевод', subtitle: translator.name, action: 'translator' },
+                        { title: 'Сезон', subtitle: 'Сезон ' + seasonNumber, action: 'season' },
+                        { title: 'Качество', subtitle: selectedQuality || 'Авто', action: 'quality' }
+                    ],
+                    onSelect: function (item) {
+                        if (item.action === 'source') {
+                            Lampa.Select.show({
+                                title: 'Источник',
+                                items: [
+                                    { title: 'Collaps DASH (1080p Full HD)', action: 'dash', selected: false },
+                                    { title: 'Collaps HLS (720p)', action: 'hls', selected: false },
+                                    { title: 'Kodik', action: 'kodik', selected: false },
+                                    { title: 'Rezka', action: 'rezka', selected: true }
+                                ],
+                                onSelect: function (s) {
+                                    pickSource(s.action);
+                                },
+                                onBack: openFilterMenu
+                            });
+                        } else if (item.action === 'translator') {
+                            Lampa.Select.show({
+                                title: 'Перевод',
+                                items: (data.translators || []).map(function (value) {
+                                    return {
+                                        title: value.name + (value.subtitles ? ' (субтитры)' : ''),
+                                        id: String(value.id),
+                                        selected: String(value.id) === String(rezkaTranslator)
+                                    };
+                                }),
+                                onSelect: function (selected) {
+                                    if (String(selected.id) === String(rezkaTranslator)) {
+                                        Lampa.Controller.toggle('content');
+                                        return;
+                                    }
+                                    refreshTranslator(selected.id);
+                                },
+                                onBack: openFilterMenu
+                            });
+                        } else if (item.action === 'season') {
+                            Lampa.Select.show({
+                                title: 'Сезон',
+                                items: rezkaSeasons.map(function (value, index) {
+                                    return { title: 'Сезон ' + (value.season || 1), index: index, selected: index === rezkaSeasonIdx };
+                                }),
+                                onSelect: function (selected) {
+                                    rezkaSeasonIdx = selected.index;
+                                    self.renderRezkaSerial();
+                                },
+                                onBack: openFilterMenu
+                            });
+                        } else if (item.action === 'quality') {
+                            Lampa.Select.show({
+                                title: 'Качество',
+                                items: [
+                                    { title: 'Авто (лучшее)', val: '', selected: !selectedQuality },
+                                    { title: '1920x1080', val: '1080p', selected: selectedQuality === '1080p' },
+                                    { title: '1280x720', val: '720p', selected: selectedQuality === '720p' },
+                                    { title: '854x480', val: '480p', selected: selectedQuality === '480p' },
+                                    { title: '640x360', val: '360p', selected: selectedQuality === '360p' }
+                                ],
+                                onSelect: function (selected) {
+                                    selectedQuality = selected.val;
+                                    self.renderRezkaSerial();
+                                },
+                                onBack: openFilterMenu
+                            });
+                        }
+                    },
+                    onBack: function () { Lampa.Controller.toggle('content'); }
+                });
+            };
+
+
+            this.renderHeader({
+                filterBadge: filterBadge,
+                onOpenFilter: openFilterMenu,
+                onRefresh: function () { self.load(buildUrl(), false); }
+            });
+
+
+            if (data.region_blocked) {
+                scroll.append($('<div class="my-collaps-warning"></div>').text('Rezka сообщает о географической блокировке. Если видео не запустится, используйте сервер/зеркало с доступом.'));
+            }
+
+
+            var title = getMovieTitle();
+            var playlist = [];
+            var episodes = (season && season.episodes) || [];
+
+
+            episodes.forEach(function (episode) {
+                var number = episode.episode || 0;
+                var hash = Lampa.Utils.hash(object.movie.id + '_rezka_s' + seasonNumber + '_e' + number);
+                var episodeTitle = episode.title || '';
+                if (!episodeTitle || /^Серия\s*\d+$/i.test(episodeTitle)) {
+                    episodeTitle = 'Серия ' + number;
+                } else {
+                    episodeTitle = 'Серия ' + number + '. ' + episodeTitle;
+                }
+
+
+                var link = rezkaPlayUrl({
+                    translator: translator.id,
+                    action: 'get_stream',
+                    season: seasonNumber,
+                    episode: number
+                });
+
+
+                var video = {
+                    title: title + ' — С' + seasonNumber + 'Э' + number + ' (' + translator.name + ')',
+                    url: link,
+                    subtitles: [],
+                    timeline: Lampa.Timeline.view(hash),
+                    season: seasonNumber,
+                    episode: number
+                };
+                playlist.push(video);
+
+
+                function playEpisode() {
+                    var current = {
+                        title: video.title,
+                        url: link,
+                        subtitles: [],
+                        timeline: video.timeline,
+                        season: video.season,
+                        episode: video.episode,
+                        resolveParams: {
+                            url: data.page_url,
+                            film_id: data.film_id,
+                            favs: data.favs || '',
+                            translator: translator.id,
+                            action: 'get_stream',
+                            season: seasonNumber,
+                            episode: number,
+                            quality: selectedQuality ? selectedQuality.replace('p', '') : 'auto',
+                            domain: REZKA_DOMAIN
+                        }
+                    };
+                    playResolvedRezka(current, playlist);
+                }
+
+
+                var badge = translator.name + ' • Rezka • ' + (selectedQuality || 'Авто');
+                var card = self.createCard(episodeTitle, badge, hash, link, playEpisode);
+                scroll.append(card);
+            });
+
+
+            if (!episodes.length) {
+                scroll.append(loadingCard('В этом сезоне у Rezka нет серий'));
+            }
+
+
+            scroll.append($('<div style="height: 5.5em; flex-shrink: 0;"></div>'));
+            this.start();
+        };
+
+
         this.empty = function (text) {
             // Шапку возвращаем, иначе на экране ошибки нечем переключать источник
             if (headerOptions) this.renderHeader(headerOptions);
+
 
             scroll.clear();
             scroll.append($('<div class="selector" style="padding: 30px 1.25em; opacity: 0.75;">' + text + '</div>'));
@@ -711,7 +1249,11 @@
                     '.my-collaps-card.is-watched { opacity: 0.65; }' +
                     '.my-collaps-card.focus, .my-collaps-card.hover { background: #fff !important; color: #000 !important; opacity: 1 !important; transform: scale(1.01); }' +
                     '.my-collaps-card.focus .timeline-bar, .my-collaps-card.hover .timeline-bar { background: #000 !important; }' +
-                    '</style>'
+                    '.my-collaps-loading { padding: 1.4em 1.2em; background: rgba(255,255,255,.06); border-radius: .8em; line-height: 1.45; display: flex; flex-direction: column; gap: .55em; align-items: flex-start; }' +
+                    '.my-collaps-warning { margin-bottom: .8em; padding: .85em 1em; border-left: 3px solid #f43f5e; background: rgba(244,63,94,.12); border-radius: 0 .5em .5em 0; font-size: .92em; line-height: 1.45; color: #fecdd3; }' +
+                    '.my-collaps-spinner { width: 1.35em; height: 1.35em; border: .18em solid rgba(255,255,255,.22); border-top-color: #fb7185; border-radius: 50%; animation: my-collaps-spin .8s linear infinite; }' +
+                    '@keyframes my-collaps-spin { to { transform: rotate(360deg); } }' +
+                '</style>'
             );
         }
 
