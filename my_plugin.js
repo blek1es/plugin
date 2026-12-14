@@ -49,8 +49,6 @@
         var selectedService = sharedService;
         var selectedSeasonNum = 0;
         var selectedVoiceId = '';
-        // Качество для серверных источников (сейчас используется только Rezka)
-        var selectedQuality = '';
         var headerOptions = null;
 
 
@@ -149,21 +147,13 @@
             }
 
 
-            // Качество для серверных источников (у Collaps его нет: там формат
-            // выбирается в меню «Источник»)
-            if (selectedQuality && selectedService !== 'collaps') {
-                url += '&quality=' + encodeURIComponent(selectedQuality);
-            }
-
-
             return url;
         }
 
 
-        // Запуск плеера. Карту качеств (playData.quality) мы НЕ передаём:
-        // иначе Lampa при старте подменяет выбранную ссылку своей по настройке
-        // «Качество по умолчанию», и выбор DASH/HLS не работает.
-        function playWithQuality(playData) {
+        // Запуск плеера. Карту качеств (playData.quality) не передаём:
+        // Lampa не должна подменять выбранную пользователем ссылку своей.
+        function playVideo(playData) {
             Lampa.Player.play(playData);
         }
 
@@ -192,8 +182,7 @@
                 url: rezkaData.page_url,
                 film_id: rezkaData.film_id,
                 favs: rezkaData.favs || '',
-                domain: REZKA_DOMAIN,
-                quality: selectedQuality ? selectedQuality.replace('p', '') : 'auto'
+                domain: REZKA_DOMAIN
             };
             for (var key in params) {
                 if (Object.prototype.hasOwnProperty.call(params, key)) all[key] = params[key];
@@ -314,38 +303,6 @@
                 });
             });
             filterBar.append(btnSource);
-
-
-            // 3.2 Качество - только для Rezka. У Collaps качество выбирается
-            // в «Источник», у Kodik сервер параметр качества не использует.
-            if (selectedService === 'rezka') {
-                var btnQuality = makeHeadChip('', 'Качество', selectedQuality || 'Авто', '');
-                btnQuality.on('hover:enter', function () {
-                    Lampa.Select.show({
-                        title: 'Качество',
-                        items: [
-                            { title: 'Авто (лучшее)', val: '', selected: !selectedQuality },
-                            { title: '1920x1080', val: '1080p', selected: selectedQuality === '1080p' },
-                            { title: '1280x720', val: '720p', selected: selectedQuality === '720p' },
-                            { title: '854x480', val: '480p', selected: selectedQuality === '480p' },
-                            { title: '640x360', val: '360p', selected: selectedQuality === '360p' }
-                        ],
-                        onSelect: function (item) {
-                            selectedQuality = item.val;
-                            // У Rezka поток резолвится при нажатии на серию/фильм,
-                            // поэтому достаточно перерисовать список
-                            if (rezkaData) {
-                                if (rezkaData.type === 'serial') self.renderRezkaSerial();
-                                else self.renderRezkaMovie();
-                            } else {
-                                options.onRefresh();
-                            }
-                        },
-                        onBack: function () { Lampa.Controller.toggle('content'); }
-                    });
-                });
-                filterBar.append(btnQuality);
-            }
 
 
             // 4. Фильтр (для сериалов)
@@ -721,7 +678,7 @@
                 var card = this.createCard((idx + 1) + '. ' + v.voice, qLabel, hash, playUrl, function (timeline) {
                     // Передаём в плеер ровно ту ссылку, которую выбрал пользователь
                     // (без карты quality - иначе Lampa её подменит)
-                    playWithQuality({
+                    playVideo({
                         title: movieTitle + ' (' + v.voice + ')',
                         url: playUrl,
                         subtitles: data.subtitles || [],
@@ -879,7 +836,7 @@
                     : (collaps ? '720p HLS' : (selectedService === 'kodik' ? 'Kodik' : 'Rezka'));
 
 
-                // Карту качеств в плеер не передаём (см. playWithQuality):
+                // Карту качеств в плеер не передаём (см. playVideo):
                 // формат уже выбран в меню «Источник»
                 var videoObj = {
                     title: movieTitle + ' — С' + seasonNum + 'Э' + eNum + ' (' + curVoice.name + ')',
@@ -895,7 +852,7 @@
 
 
                 var card = this.createCard(epTitle, curVoice.name + ' • ' + qLabel, hash, playUrl, function () {
-                    playWithQuality(videoObj);
+                    playVideo(videoObj);
                     Lampa.Player.playlist(playlist);
                 });
                 scroll.append(card);
@@ -938,7 +895,7 @@
 
 
             movieVoices.forEach(function (translator, index) {
-                var badge = (translator.subtitles ? 'Субтитры' : 'Озвучка') + ' • Rezka • ' + (selectedQuality || 'Авто');
+                var badge = (translator.subtitles ? 'Субтитры' : 'Озвучка') + ' • Rezka';
                 var playLink = rezkaPlayUrl({
                     translator: translator.id,
                     action: 'get_movie',
@@ -960,7 +917,6 @@
                             favs: data.favs || '',
                             translator: translator.id,
                             action: 'get_movie',
-                            quality: selectedQuality ? selectedQuality.replace('p', '') : 'auto',
                             domain: REZKA_DOMAIN,
                             camrip: translator.camrip || 0,
                             ads: translator.ads || 0,
@@ -1041,8 +997,7 @@
                     items: [
                         { title: 'Источник', subtitle: 'Rezka', action: 'source' },
                         { title: 'Перевод', subtitle: translator.name, action: 'translator' },
-                        { title: 'Сезон', subtitle: 'Сезон ' + seasonNumber, action: 'season' },
-                        { title: 'Качество', subtitle: selectedQuality || 'Авто', action: 'quality' }
+                        { title: 'Сезон', subtitle: 'Сезон ' + seasonNumber, action: 'season' }
                     ],
                     onSelect: function (item) {
                         if (item.action === 'source') {
@@ -1086,22 +1041,6 @@
                                 }),
                                 onSelect: function (selected) {
                                     rezkaSeasonIdx = selected.index;
-                                    self.renderRezkaSerial();
-                                },
-                                onBack: openFilterMenu
-                            });
-                        } else if (item.action === 'quality') {
-                            Lampa.Select.show({
-                                title: 'Качество',
-                                items: [
-                                    { title: 'Авто (лучшее)', val: '', selected: !selectedQuality },
-                                    { title: '1920x1080', val: '1080p', selected: selectedQuality === '1080p' },
-                                    { title: '1280x720', val: '720p', selected: selectedQuality === '720p' },
-                                    { title: '854x480', val: '480p', selected: selectedQuality === '480p' },
-                                    { title: '640x360', val: '360p', selected: selectedQuality === '360p' }
-                                ],
-                                onSelect: function (selected) {
-                                    selectedQuality = selected.val;
                                     self.renderRezkaSerial();
                                 },
                                 onBack: openFilterMenu
@@ -1176,7 +1115,6 @@
                             action: 'get_stream',
                             season: seasonNumber,
                             episode: number,
-                            quality: selectedQuality ? selectedQuality.replace('p', '') : 'auto',
                             domain: REZKA_DOMAIN
                         }
                     };
@@ -1184,7 +1122,7 @@
                 }
 
 
-                var badge = translator.name + ' • Rezka • ' + (selectedQuality || 'Авто');
+                var badge = translator.name + ' • Rezka';
                 var card = self.createCard(episodeTitle, badge, hash, link, playEpisode);
                 scroll.append(card);
             });
