@@ -1429,3 +1429,4 @@ if __name__ == '__main__':
     port = int(os.environ.get('PORT', 7860))
     print(f"Сервер Collaps/Kodik/Rezka запущен на порту {port}, домен Rezka: {REZKA_DOMAIN}...")
     ThreadingHTTPServer(('0.0.0.0', port), CollapsBackendHandler).serve_forever()
+
