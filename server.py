@@ -34,9 +34,9 @@ KODIK_CACHE_TTL = 1800
 
 class CollapsBackendHandler(SimpleHTTPRequestHandler):
     def end_headers(self):
-        self.send_header('Access-Control-Allow-Origin', '')
+        self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Methods', 'GET, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', '')
+        self.send_header('Access-Control-Allow-Headers', '*')
         self.send_header('Access-Control-Allow-Private-Network', 'true')
         self.send_header('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges')
         self.send_header('Cache-Control', 'no-store')
@@ -644,4 +644,3 @@ if __name__ == '__main__':
     port = int(os.environ.get('PORT', 7860))
     print(f"Сервер Collaps запущен на порту {port}...")
     ThreadingHTTPServer(('0.0.0.0', port), CollapsBackendHandler).serve_forever()
-
