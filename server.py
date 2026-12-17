@@ -75,7 +75,11 @@ class CollapsBackendHandler(SimpleHTTPRequestHandler):
         elif parsed.path == '/proxy':
             target_url = params.get('url', [''])[0]
             audio_idx = params.get('audio', [''])[0]
-            self.proxy_stream(target_url, base_url, audio_idx)
+            ref_override = params.get('ref', [''])[0]
+            voices_raw = params.get('voices', [''])[0]
+            voices_list = [v for v in voices_raw.split('|') if v] if voices_raw else []
+            self.proxy_stream(target_url, base_url, audio_idx, ref_override, voices_list)
+
 
         elif parsed.path == '/proxy_dash':
             base_part = params.get('base', [''])[0]
@@ -389,7 +393,8 @@ class CollapsBackendHandler(SimpleHTTPRequestHandler):
         }
 
     # ---------------------------------------------------------------- Collaps
-    def proxy_stream(self, target_url, base_url, audio_idx=''):
+    def proxy_stream(self, target_url, base_url, audio_idx='', ref_override='', voices_list=None):
+
         if not target_url:
             self.send_error(400, "Missing url")
             return
@@ -408,17 +413,18 @@ class CollapsBackendHandler(SimpleHTTPRequestHandler):
         try:
             r = requests.get(target_url, headers=headers, stream=True, timeout=15)
             content_type = r.headers.get('Content-Type', 'application/octet-stream')
+            ref_param = f"&ref={urllib.parse.quote(ref_override, safe='')}" if ref_override else ""
 
             # 1. DASH (.mpd) для 1080p: переписываем пути сегментов на наш прокси
             if '.mpd' in target_url or 'dash+xml' in content_type.lower():
                 xml_text = r.text
 
                 # Определяем базовый URL: либо из первого <BaseURL>, либо из адреса самого .mpd
-                bases = re.findall(r'<BaseURL>(.?)</BaseURL>', xml_text)
+                bases = re.findall(r'<BaseURL>(.*?)</BaseURL>', xml_text)
                 if bases:
                     effective_base = urllib.parse.urljoin(target_url, bases[0].strip())
                     # Удаляем все теги <BaseURL>, так как каждый путь будет проксирован явно
-                    xml_text = re.sub(r'<BaseURL>.?</BaseURL>', '', xml_text)
+                    xml_text = re.sub(r'<BaseURL>.*?</BaseURL>', '', xml_text)
                 else:
                     effective_base = target_url
 
@@ -429,9 +435,35 @@ class CollapsBackendHandler(SimpleHTTPRequestHandler):
                     abs_url = urllib.parse.urljoin(effective_base, rel_path)
                     # Оставляем '$' нетронутым, чтобы dash.js мог подставить $Number$ и $RepresentationID$
                     encoded = urllib.parse.quote(abs_url, safe='$')
-                    return f'{attr_name}="{base_url}/proxy?url={encoded}"'
+                    return f'{attr_name}="{base_url}/proxy?url={encoded}{ref_param}"'
 
                 xml_text = re.sub(r'(initialization|media)="([^"]+)"', repl_dash_attr, xml_text)
+
+                # Подставляем названия озвучек в <AdaptationSet> для аудиодорожек
+                if voices_list:
+                    dash_audio_idx = [0]
+
+                    def add_dash_audio_label(m):
+                        block = m.group(0)
+                        if 'audio' in block.lower() and ('mimeType="audio' in block or 'contentType="audio"' in block or 'codecs="mp4a' in block or 'codecs="opus' in block):
+                            idx = dash_audio_idx[0]
+                            dash_audio_idx[0] += 1
+                            if idx < len(voices_list):
+                                safe_name = html.escape(voices_list[idx], quote=True)
+                                # Вставляем label="..." и <Label>...</Label> в открывающий тег <AdaptationSet>
+                                open_tag_m = re.match(r'<AdaptationSet\b[^>]*>', block)
+                                if open_tag_m:
+                                    open_tag = open_tag_m.group(0)
+                                    if 'label="' in open_tag:
+                                        new_open = re.sub(r'label="[^"]*"', f'label="{safe_name}"', open_tag)
+                                    else:
+                                        new_open = open_tag[:-1] + f' label="{safe_name}">'
+                                    block = new_open + f'<Label>{safe_name}</Label>' + block[len(open_tag):]
+                        return block
+
+                    xml_text = re.sub(r'<AdaptationSet\b[^>]*>.*?</AdaptationSet>', add_dash_audio_label, xml_text, flags=re.DOTALL)
+
+
 
                 body = xml_text.encode('utf-8')
                 self.send_response(200)
@@ -450,20 +482,29 @@ class CollapsBackendHandler(SimpleHTTPRequestHandler):
                     s = line.strip()
                     if s and not s.startswith('#'):
                         abs_url = urllib.parse.urljoin(target_url, s)
-                        lines.append(f"{base_url}/proxy?url={urllib.parse.quote(abs_url, safe='')}")
+                        lines.append(f"{base_url}/proxy?url={urllib.parse.quote(abs_url, safe='')}{ref_param}")
                     elif s.startswith('#EXT-X-MEDIA:') and 'TYPE=AUDIO' in s:
-                        # Переключаем DEFAULT=YES на выбранную дорожку
-                        if audio_idx.isdigit():
-                            target_i = int(audio_idx)
-                            if 'GROUP-ID="audio0"' in s:
+                        if 'GROUP-ID="audio0"' in s or 'GROUP-ID=' not in s:
+                            # Подменяем NAME="..." на реальное название озвучки
+                            if voices_list and audio_counter < len(voices_list):
+                                safe_v = voices_list[audio_counter].replace('"', "'")
+                                if 'NAME="' in s:
+                                    s = re.sub(r'NAME="[^"]*"', f'NAME="{safe_v}"', s)
+                                else:
+                                    s += f',NAME="{safe_v}"'
+
+                            # Переключаем DEFAULT=YES на выбранную дорожку
+                            if audio_idx.isdigit():
+                                target_i = int(audio_idx)
                                 is_sel = (audio_counter == target_i)
-                                audio_counter += 1
                                 s = re.sub(r'DEFAULT=(YES|NO)', f'DEFAULT={"YES" if is_sel else "NO"}', s)
                                 s = re.sub(r'AUTOSELECT=(YES|NO)', f'AUTOSELECT={"YES" if is_sel else "NO"}', s)
 
+                            audio_counter += 1
+
                         def repl_uri(m):
                             abs_u = urllib.parse.urljoin(target_url, m.group(1))
-                            return f'URI="{base_url}/proxy?url={urllib.parse.quote(abs_u, safe="")}"'
+                            return f'URI="{base_url}/proxy?url={urllib.parse.quote(abs_u, safe="")}{ref_param}"'
 
                         lines.append(re.sub(r'URI="([^"]+)"', repl_uri, s))
                     else:
@@ -476,6 +517,7 @@ class CollapsBackendHandler(SimpleHTTPRequestHandler):
                 self.wfile.write(body)
                 return
 
+
             # 3. Видео/аудио сегменты и субтитры
             self.send_response(r.status_code)
             self.send_header('Content-Type', content_type)
@@ -486,16 +528,27 @@ class CollapsBackendHandler(SimpleHTTPRequestHandler):
             for chunk in r.iter_content(chunk_size=65536):
                 if chunk:
                     self.wfile.write(chunk)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            pass
         except Exception as e:
-            self.send_error(502, str(e))
+            try:
+                safe_msg = str(e).encode('ascii', 'ignore').decode('ascii') or 'Bad Gateway'
+                self.send_error(502, safe_msg)
+            except Exception:
+                pass
 
-    def wrap_url(self, raw_url, base_url, audio_idx=''):
+    def wrap_url(self, raw_url, base_url, audio_idx='', voices=None):
         if not raw_url:
             return ""
         q = f"{base_url}/proxy?url={urllib.parse.quote(raw_url, safe='')}"
         if audio_idx != '':
             q += f"&audio={audio_idx}"
+        if voices:
+            # Передаем названия озвучек по порядку дорожек в потоке
+            v_str = "|".join(str(v).replace('|', '/') for v in voices)
+            q += f"&voices={urllib.parse.quote(v_str, safe='')}"
         return q
+
 
     def extract_voices(self, audio_obj):
         if not isinstance(audio_obj, dict):
@@ -558,7 +611,7 @@ class CollapsBackendHandler(SimpleHTTPRequestHandler):
             title = title_m.group(1) if title_m else "Видео"
 
 
-            # Проверяем, сериал ли это
+                       # Проверяем, сериал ли это
             raw_seasons = self.extract_json_array(js_text, 'seasons')
             if raw_seasons:
                 seasons_out = []
@@ -567,7 +620,9 @@ class CollapsBackendHandler(SimpleHTTPRequestHandler):
                     for ep in s.get("episodes", []):
                         raw_hls = ep.get("hls", "")
                         raw_dash = ep.get("dash") or ep.get("dasha") or ""
-                        voices = self.extract_voices(ep.get("audio", {}))
+                        audio_obj = ep.get("audio") or {}
+                        raw_names = audio_obj.get("names", [])
+                        voices = self.extract_voices(audio_obj)
                         subs = [
                             {"label": c.get("name", "Субтитры"), "url": self.wrap_url(c.get("url"), base_url)}
                             for c in (ep.get("cc") or []) if c.get("url")
@@ -576,8 +631,8 @@ class CollapsBackendHandler(SimpleHTTPRequestHandler):
                             "episode": int(ep.get("episode") or 1),
                             "title": ep.get("title", ""),
                             "raw_hls": raw_hls,
-                            "hls": self.wrap_url(raw_hls, base_url),
-                            "dash": self.wrap_url(raw_dash, base_url),
+                            "hls": self.wrap_url(raw_hls, base_url, voices=raw_names),
+                            "dash": self.wrap_url(raw_dash, base_url, voices=raw_names),
                             "voices": voices,
                             "subtitles": subs
                         })
@@ -593,20 +648,22 @@ class CollapsBackendHandler(SimpleHTTPRequestHandler):
             hls_m = re.search(r'hls\s*:\s*["\']([^"\']+)["\']', js_text)
             raw_hls = hls_m.group(1) if hls_m else ""
 
-
             dash_m = re.search(r'dasha?\s*:\s*["\']([^"\']+)["\']', js_text)
             raw_dash = dash_m.group(1) if dash_m else ""
 
+            raw_names = []
             voices = []
-            audio_m = re.search(r'audio\s*:\s*({.*?})', js_text, re.DOTALL)
+            audio_m = re.search(r'audio\s*:\s*(\{.*?\})', js_text, re.DOTALL)
             if audio_m:
                 try:
-                    voices = self.extract_voices(json.loads(audio_m.group(1)))
+                    audio_obj = json.loads(audio_m.group(1))
+                    raw_names = audio_obj.get("names", [])
+                    voices = self.extract_voices(audio_obj)
                 except Exception:
                     pass
 
             subs = []
-            cc_m = re.search(r'cc\s*:\s*([.*?])', js_text, re.DOTALL)
+            cc_m = re.search(r'cc\s*:\s*(\[.*?\])', js_text, re.DOTALL)
             if cc_m:
                 try:
                     for c in json.loads(cc_m.group(1)):
@@ -620,8 +677,8 @@ class CollapsBackendHandler(SimpleHTTPRequestHandler):
                 for v in voices:
                     variants.append({
                         "voice": v["name"],
-                        "hls": self.wrap_url(raw_hls, base_url, str(v["stream_idx"])),
-                        "dash": self.wrap_url(raw_dash, base_url)
+                        "hls": self.wrap_url(raw_hls, base_url, str(v["stream_idx"]), voices=raw_names),
+                        "dash": self.wrap_url(raw_dash, base_url, voices=raw_names)
                     })
             else:
                 variants.append({
@@ -629,6 +686,7 @@ class CollapsBackendHandler(SimpleHTTPRequestHandler):
                     "hls": self.wrap_url(raw_hls, base_url),
                     "dash": self.wrap_url(raw_dash, base_url)
                 })
+
 
             return {
                 "success": True,
@@ -644,3 +702,4 @@ if __name__ == '__main__':
     port = int(os.environ.get('PORT', 7860))
     print(f"Сервер Collaps запущен на порту {port}...")
     ThreadingHTTPServer(('0.0.0.0', port), CollapsBackendHandler).serve_forever()
+
