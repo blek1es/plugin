@@ -418,7 +418,7 @@
             last_focus = null;
 
             var hasDash = data.variants.some(function (v) { return Boolean(v.dash); });
-            if (!hasDash && selectedService !== 'kodik') selectedFormat = '720p';
+            if (!hasDash && selectedService === 'collaps') selectedFormat = '720p';
 
             this.renderHeader({
                 onRefresh: function () { self.load(buildUrl(), false); }
@@ -427,25 +427,31 @@
             var hash = Lampa.Utils.hash(object.movie.id + '_collaps_movie');
             var movieTitle = getMovieTitle();
 
+            // --- ВСТАВЛЯЕМ СЮДА (вместо старого data.variants.forEach) ---
+            var voiceNames = data.variants.map(function (item) { return item.voice; });
+
             data.variants.forEach(function (v, idx) {
-                var useDash = (selectedFormat === '1080p' && v.dash);
+                var useDash = (selectedService === 'collaps' && selectedFormat === '1080p' && v.dash);
                 var playUrl = useDash ? v.dash : (v.url || v.hls || '');
-                var qLabel = useDash ? '1080p DASH' : (selectedService === 'kodik' ? 'Kodik • Смотреть' : '720p HLS • Смотреть');
+                var qLabel = useDash ? '1080p DASH' : (selectedService === 'kodik' ? 'Kodik • Смотреть' : (selectedService === 'turbo' ? 'Turbo • Смотреть' : '720p HLS • Смотреть'));
 
                 var card = this.createCard((idx + 1) + '. ' + v.voice, qLabel, hash, playUrl, function (timeline) {
                     Lampa.Player.play({
                         title: movieTitle + ' (' + v.voice + ')',
                         url: playUrl,
+                        voices: selectedService === 'collaps' ? voiceNames : [],
                         subtitles: data.subtitles || [],
                         timeline: timeline
                     });
                 });
                 scroll.append(card);
             }.bind(this));
+            // --- КОНЕЦ ВСТАВКИ ---
 
             scroll.append($('<div style="height: 5.5em; flex-shrink: 0;"></div>'));
             this.start();
         };
+
 
         this.renderSerial = function () {
             scroll.clear();
@@ -548,14 +554,16 @@
                 });
             }.bind(this);
 
-            this.renderHeader({
+        this.renderHeader({
                 filterBadge: filterBadge,
                 onOpenFilter: openFilterMenu,
                 onRefresh: function () { self.load(buildUrl(), false); }
             });
 
+            // --- ВСТАВЛЯЕМ СРАЗУ ПОСЛЕ this.renderHeader ---
             var movieTitle = getMovieTitle();
             var playlist = [];
+            var voiceNames = voices.map(function (v) { return v.name; });
 
             episodes.forEach(function (ep) {
                 var eNum = ep.episode || 1;
@@ -563,27 +571,28 @@
                 var hash = Lampa.Utils.hash(object.movie.id + '_collaps_s' + seasonNum + '_e' + eNum);
                 var timeline = Lampa.Timeline.view(hash);
 
-                var useDash = (selectedService !== 'kodik' && selectedFormat === '1080p' && ep.dash);
+                var useDash = (selectedService === 'collaps' && selectedFormat === '1080p' && ep.dash);
                 var playUrl;
 
                 if (selectedService === 'kodik') {
                     // У Kodik ссылка уже привязана к выбранной озвучке
                     playUrl = ep.hls || '';
+                } else if (selectedService === 'turbo') {
+                    playUrl = (ep.voice_urls && ep.voice_urls[String(curVoice.stream_idx)]) || ep.hls || '';
                 } else {
                     var sep = (ep.hls && ep.hls.indexOf('?') !== -1) ? '&' : '?';
                     var hlsWithAudio = ep.hls ? (ep.hls + sep + 'audio=' + curVoice.stream_idx) : '';
                     playUrl = (useDash ? ep.dash : hlsWithAudio) || ep.hls || '';
                 }
 
-                var qLabel = useDash ? '1080p DASH' : (selectedService === 'kodik' ? 'Kodik' : '720p HLS');
+                var qLabel = useDash ? '1080p DASH' : (selectedService === 'kodik' ? 'Kodik' : (selectedService === 'turbo' ? 'Turbo' : '720p HLS'));
 
                 var videoObj = {
                     title: movieTitle + ' — С' + seasonNum + 'Э' + eNum + ' (' + curVoice.name + ')',
                     url: playUrl,
+                    voices: selectedService === 'collaps' ? voiceNames : [],
                     subtitles: ep.subtitles || [],
                     timeline: timeline,
-                    // season/episode нужны, чтобы Lampa показала блок «Следующая серия»
-                    // в плеере и корректно находила текущую серию в плейлисте
                     season: seasonNum,
                     episode: eNum
                 };
@@ -595,10 +604,12 @@
                 });
                 scroll.append(card);
             }.bind(this));
+            // --- КОНЕЦ ВСТАВКИ ---
 
             scroll.append($('<div style="height: 5.5em; flex-shrink: 0;"></div>'));
             this.start();
         };
+
 
         this.empty = function (text) {
             // Шапку возвращаем, иначе на экране ошибки нечем переключать источник
@@ -651,6 +662,39 @@
         }
 
         Lampa.Component.add('my_collaps', MyCollapsComponent);
+
+        var currentPlayingVoices = [];
+
+        Lampa.Player.listener.follow('start', function (data) {
+            currentPlayingVoices = (data && Array.isArray(data.voices)) ? data.voices : [];
+        });
+
+        Lampa.Player.listener.follow('destroy', function () {
+            currentPlayingVoices = [];
+        });
+
+        var origSelectShow = Lampa.Select.show;
+        Lampa.Select.show = function (params) {
+            if (currentPlayingVoices.length && params && params.items && params.items.length) {
+                var menuTitle = String(params.title || '').toLowerCase();
+                var isAudioTitle = /(аудио|звук|озвуч|дорожк|audio|sound|track)/i.test(menuTitle);
+                var isAudioPattern = params.items.some(function (it) {
+                    return it && typeof it.title === 'string' && /^\d+\s*\/\s*[a-z0-9_-]+/i.test(it.title.trim());
+                });
+
+                if (isAudioTitle || isAudioPattern) {
+                    params.items.forEach(function (it, idx) {
+                        if (currentPlayingVoices[idx]) {
+                            it.title = currentPlayingVoices[idx];
+                        }
+                    });
+                }
+            }
+            return origSelectShow.apply(this, arguments);
+        };
+
+
+
 
         Lampa.Listener.follow('full', function (e) {
             if (e.type !== 'complite') return;
